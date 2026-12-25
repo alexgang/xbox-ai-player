@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xbox-ai-player"
+version = "0.1.0"
+description = "Control an Xbox console from Windows 11 via Web Remote Play + virtual Gamepad API injection so Gemini can play real-time action & 2-player co-op games with you."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "playwright>=1.45.0",
+    "google-genai>=1.0.0",
+    "pydantic>=2.7.0",
+    "pillow>=10.0.0",
+    "python-dotenv>=1.0.0",
+    "numpy>=1.26.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+]
+
+[project.scripts]
+xbox-ai-player = "xbox_ai_player.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+xbox_ai_player = ["controller/*.js", "web/*.html"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

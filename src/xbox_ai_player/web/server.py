@@ -1,0 +1,124 @@
+"""FastAPI mobile-friendly Web Console for controlling the NAS Xbox AI Bot."""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import HTMLResponse, Response
+from pydantic import BaseModel
+
+from xbox_ai_player.web.manager import NasServiceManager
+
+_INDEX_HTML_PATH = Path(__file__).with_name("index.html")
+
+
+class StartRequest(BaseModel):
+    bot_mode: str = "brotato"
+    loop_hz: float = 16.0
+
+
+class CalloutRequest(BaseModel):
+    text: str
+
+
+class ManualTapRequest(BaseModel):
+    button: str
+    duration_ms: int = 110
+
+
+class ReloadBotRequest(BaseModel):
+    filename: str
+
+
+def create_app(
+    manager: NasServiceManager,
+    *,
+    auto_open_browser: bool = True,
+) -> FastAPI:
+    """Create the FastAPI app bound to a NasServiceManager instance."""
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if auto_open_browser:
+            try:
+                await manager.ensure_browser()
+            except Exception:
+                # Allow server to stay reachable so user can inspect status/logs
+                pass
+        yield
+        await manager.shutdown()
+
+    app = FastAPI(title="Xbox AI Partner — NAS Console", lifespan=lifespan)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index() -> str:
+        return _INDEX_HTML_PATH.read_text(encoding="utf-8")
+
+    @app.get("/api/status")
+    async def get_status() -> dict[str, Any]:
+        return manager.get_status()
+
+    @app.post("/api/browser/open")
+    async def open_browser() -> dict[str, Any]:
+        await manager.ensure_browser()
+        return manager.get_status()
+
+    @app.post("/api/start")
+    async def start_bot(req: StartRequest) -> dict[str, Any]:
+        try:
+            return await manager.start_bot(bot_mode=req.bot_mode, loop_hz=req.loop_hz)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/stop")
+    async def stop_bot() -> dict[str, Any]:
+        return await manager.stop_bot(estop=False)
+
+    @app.post("/api/estop")
+    async def estop() -> dict[str, Any]:
+        return await manager.stop_bot(estop=True)
+
+    @app.post("/api/pause")
+    async def pause_bot() -> dict[str, Any]:
+        return await manager.set_paused(True)
+
+    @app.post("/api/resume")
+    async def resume_bot() -> dict[str, Any]:
+        return await manager.set_paused(False)
+
+    @app.post("/api/callout")
+    async def send_callout(req: CalloutRequest) -> dict[str, Any]:
+        msg = manager.submit_callout(req.text)
+        return {"message": msg, "status": manager.get_status()}
+
+    @app.post("/api/bot/params")
+    async def update_params(params: dict[str, Any]) -> dict[str, Any]:
+        updated = manager.update_bot_params(params)
+        return {"params": updated}
+
+    @app.post("/api/bot/reload")
+    async def reload_custom_bot(req: ReloadBotRequest) -> dict[str, Any]:
+        try:
+            return manager.load_custom_script(req.filename)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/manual/tap")
+    async def manual_tap(req: ManualTapRequest) -> dict[str, Any]:
+        return await manager.manual_tap(req.button, duration_ms=req.duration_ms)
+
+    @app.get("/api/frame.jpg")
+    async def get_frame(radar: bool = Query(default=True)) -> Response:
+        jpeg = manager.get_frame_jpeg(radar=radar)
+        if not jpeg:
+            return Response(status_code=204)
+        return Response(
+            content=jpeg,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    return app

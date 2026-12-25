@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <title>Xbox AI 队友 · NAS 控制台</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #131c31;
+      --border: #24324d;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --green: #22c55e;
+      --blue: #38bdf8;
+      --amber: #f59e0b;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; padding: 14px;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      max-width: 680px; margin-inline: auto;
+    }
+    h1 { font-size: 18px; margin: 0 0 4px; display: flex; align-items: center; justify-content: space-between; }
+    .sub { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px; margin-bottom: 12px;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .pill {
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      background: #1e293b; color: var(--muted);
+    }
+    .pill.on { background: rgba(34,197,94,.2); color: #86efac; }
+    .pill.warn { background: rgba(245,158,11,.2); color: #fcd34d; }
+    .pill.err { background: rgba(239,68,68,.25); color: #fca5a5; }
+    button {
+      border: 0; border-radius: 10px; padding: 10px 14px; font-size: 14px;
+      font-weight: 600; cursor: pointer; color: #fff; background: #2563eb;
+      flex: 1 1 auto; min-height: 42px;
+    }
+    button.green { background: #16a34a; }
+    button.amber { background: #d97706; }
+    button.red { background: #dc2626; }
+    button.slate { background: #334155; }
+    button:active { transform: scale(0.98); }
+    .radar-wrap {
+      position: relative; width: 100%; aspect-ratio: 16/9; background: #060a14;
+      border-radius: 8px; overflow: hidden; border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .radar-wrap img { width: 100%; height: 100%; object-fit: contain; }
+    .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+    .metric { background: #0d1526; border-radius: 8px; padding: 6px; text-align: center; }
+    .metric .v { font-size: 15px; font-weight: 700; color: var(--blue); }
+    .metric .k { font-size: 11px; color: var(--muted); }
+    label { display: flex; justify-content: space-between; font-size: 13px; margin: 8px 0 4px; color: #cbd5e1; }
+    input[type="range"] { width: 100%; accent-color: var(--blue); }
+    select, input[type="text"] {
+      width: 100%; padding: 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: #0d1526; color: var(--text); font-size: 14px;
+    }
+    .dpad { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
+    .section-title { font-size: 13px; font-weight: 700; color: #93c5fd; margin: 0 0 8px; }
+  </style>
+</head>
+<body>
+  <h1>
+    <span>🎮 Xbox AI 队友 · NAS 控制台</span>
+    <span id="statusBadge" class="pill">连接中...</span>
+  </h1>
+  <div class="sub">本地零延迟视觉算法驱动 · 无需 Windows · 0 API 费用</div>
+
+  <div class="card">
+    <div class="row">
+      <button class="green" onclick="api('/api/start', {bot_mode: 'brotato', loop_hz: 16})">▶ 启动土豆兄弟 Bot</button>
+      <button class="amber" onclick="api('/api/pause')">⏸ 暂停</button>
+      <button class="red" onclick="api('/api/estop')">🛑 急停</button>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <button class="slate" onclick="openVnc()">🖥️ 打开 noVNC 登录微软账号 / 选主机</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <span class="section-title" style="margin:0;">实时 AI 视觉雷达</span>
+      <label style="margin:0;gap:6px;align-items:center;">
+        <input id="radarToggle" type="checkbox" checked /> 显示势场向量叠加
+      </label>
+    </div>
+    <div class="radar-wrap">
+      <img id="radarImg" alt="等待 Xbox Remote Play 画面..." />
+    </div>
+    <div class="metrics">
+      <div class="metric"><div class="v" id="mPhase">-</div><div class="k">阶段</div></div>
+      <div class="metric"><div class="v" id="mMs">-</div><div class="k">计算耗时</div></div>
+      <div class="metric"><div class="v" id="mHz">-</div><div class="k">闭环频率</div></div>
+      <div class="metric"><div class="v" id="mThreats">-</div><div class="k">威胁 / 掉落</div></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">🗣️ 实时指挥 AI 队友（语音 / 快捷战术）</div>
+    <div class="row" style="margin-bottom:8px;">
+      <input id="calloutInput" type="text" placeholder="输入指令，如：保守躲避、疯狂吃材料、往左走..." style="flex:1 1 200px;" />
+      <button onclick="sendCallout()" style="flex:0 0 76px;">发送</button>
+      <button class="slate" onclick="startVoice()" style="flex:0 0 56px;">🎤</button>
+    </div>
+    <div class="row">
+      <button class="slate" onclick="quickCallout('保守躲避')">🛡️ 保守躲避</button>
+      <button class="slate" onclick="quickCallout('疯狂吃材料')">💎 疯狂吃材料</button>
+      <button class="slate" onclick="quickCallout('回中间')">🎯 回中间</button>
+      <button class="slate" onclick="quickCallout('/clear')">🧹 恢复默认</button>
+    </div>
+    <div id="orderHint" class="sub" style="margin:8px 0 0;">当前指令：无</div>
+  </div>
+
+  <div class="card">
+    <div class="section-title">🥔 土豆兄弟参数实时微调</div>
+    <label><span>2P 角色光环颜色</span><span id="vColor">cyan</span></label>
+    <select id="pColor" onchange="pushParams()">
+      <option value="cyan">青色 (Cyan)</option>
+      <option value="blue">蓝色 (Blue)</option>
+      <option value="yellow">黄色 (Yellow)</option>
+      <option value="purple">紫色 (Purple)</option>
+      <option value="green">绿色 (Green)</option>
+      <option value="auto">自动追踪 (Auto)</option>
+    </select>
+
+    <label><span>红叉/弹幕躲避权重（越大越保命）</span><span id="vDanger">2.8</span></label>
+    <input id="pDanger" type="range" min="1.0" max="6.0" step="0.2" value="2.8" oninput="pushParams()" />
+
+    <label><span>绿色材料吸引权重（越大越贪发育）</span><span id="vLoot">1.0</span></label>
+    <input id="pLoot" type="range" min="0.0" max="3.0" step="0.1" value="1.0" oninput="pushParams()" />
+
+    <label style="margin-top:10px;">
+      <span>商店界面自动按 A 确认/准备</span>
+      <input id="pAutoShop" type="checkbox" onchange="pushParams()" />
+    </label>
+  </div>
+
+  <div class="card">
+    <div class="section-title">🛒 商店/选人快捷手柄按键（手机代按）</div>
+    <div class="dpad">
+      <button class="slate" onclick="tap('DPAD_UP')">⬆ 上</button>
+      <button class="slate" onclick="tap('DPAD_DOWN')">⬇ 下</button>
+      <button class="slate" onclick="tap('DPAD_LEFT')">⬅ 左</button>
+      <button class="slate" onclick="tap('DPAD_RIGHT')">➡ 右</button>
+      <button class="green" onclick="tap('A')">A 确认/买</button>
+      <button class="red" onclick="tap('B')">B 返回</button>
+      <button class="amber" onclick="tap('X')">X 刷新/锁</button>
+      <button class="slate" onclick="tap('Y')">Y</button>
+    </div>
+  </div>
+
+  <script>
+    let vncPort = 6080;
+    let paramsLoaded = false;
+
+    async function api(url, body = null) {
+      const opts = body
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+        : { method: "POST" };
+      const res = await fetch(url, opts);
+      return res.json();
+    }
+
+    function openVnc() {
+      const host = window.location.hostname;
+      window.open(`http://${host}:${vncPort}/vnc.html?autoconnect=true&resize=scale`, "_blank");
+    }
+
+    async function sendCallout() {
+      const el = document.getElementById("calloutInput");
+      if (!el.value.trim()) return;
+      await api("/api/callout", { text: el.value.trim() });
+      el.value = "";
+      refreshStatus();
+    }
+
+    async function quickCallout(text) {
+      await api("/api/callout", { text });
+      refreshStatus();
+    }
+
+    async function tap(button) {
+      await api("/api/manual/tap", { button, duration_ms: 120 });
+    }
+
+    async function pushParams() {
+      const danger = parseFloat(document.getElementById("pDanger").value);
+      const loot = parseFloat(document.getElementById("pLoot").value);
+      const color = document.getElementById("pColor").value;
+      const autoShop = document.getElementById("pAutoShop").checked;
+      document.getElementById("vDanger").textContent = danger.toFixed(1);
+      document.getElementById("vLoot").textContent = loot.toFixed(1);
+      document.getElementById("vColor").textContent = color;
+      await api("/api/bot/params", {
+        player_color: color,
+        danger_weight: danger,
+        loot_weight: loot,
+        auto_shop: autoShop,
+      });
+    }
+
+    function startVoice() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) {
+        alert("当前浏览器不支持原生语音识别，请直接输入或点快捷按钮。");
+        return;
+      }
+      const rec = new SR();
+      rec.lang = "zh-CN";
+      rec.onresult = (e) => {
+        const text = e.results[0][0].transcript;
+        document.getElementById("calloutInput").value = text;
+        sendCallout();
+      };
+      rec.start();
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status");
+        const s = await res.json();
+        vncPort = s.vnc_port || 6080;
+
+        const badge = document.getElementById("statusBadge");
+        if (s.estop) {
+          badge.textContent = "E-STOP 急停";
+          badge.className = "pill err";
+        } else if (s.paused) {
+          badge.textContent = "已暂停";
+          badge.className = "pill warn";
+        } else if (s.bot_running) {
+          badge.textContent = `运行中 (${s.bot_mode})`;
+          badge.className = "pill on";
+        } else {
+          badge.textContent = s.browser_connected ? "浏览器就绪" : "待启动";
+          badge.className = "pill";
+        }
+
+        const t = s.telemetry || {};
+        document.getElementById("mPhase").textContent = t.phase || "-";
+        document.getElementById("mMs").textContent = t.process_ms != null ? `${t.process_ms}ms` : "-";
+        document.getElementById("mHz").textContent = s.actual_hz ? `${s.actual_hz}Hz` : "-";
+        document.getElementById("mThreats").textContent =
+          t.threat_count != null ? `${t.threat_count} / ${t.loot_count}` : "-";
+        document.getElementById("orderHint").textContent = `当前指令：${s.active_order || "无"}`;
+
+        if (!paramsLoaded && s.params && s.params.danger_weight != null) {
+          paramsLoaded = true;
+          document.getElementById("pDanger").value = s.params.danger_weight;
+          document.getElementById("vDanger").textContent = Number(s.params.danger_weight).toFixed(1);
+          document.getElementById("pLoot").value = s.params.loot_weight;
+          document.getElementById("vLoot").textContent = Number(s.params.loot_weight).toFixed(1);
+          document.getElementById("pColor").value = s.params.player_color;
+          document.getElementById("vColor").textContent = s.params.player_color;
+          document.getElementById("pAutoShop").checked = Boolean(s.params.auto_shop);
+        }
+      } catch (_) {}
+    }
+
+    function refreshFrame() {
+      const radar = document.getElementById("radarToggle").checked ? "true" : "false";
+      const img = document.getElementById("radarImg");
+      img.src = `/api/frame.jpg?radar=${radar}&t=${Date.now()}`;
+    }
+
+    refreshStatus();
+    setInterval(refreshStatus, 800);
+    setInterval(refreshFrame, 350);
+  </script>
+</body>
+</html>

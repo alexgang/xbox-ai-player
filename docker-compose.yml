@@ -1,0 +1,47 @@
+# 黑群晖（星际蜗牛 D 款 / Intel J1900 4GB 内存）专属优化部署配置
+# 使用方式：将本目录传到群晖 /volume1/docker/xbox-ai-player，然后运行：
+#   docker compose up -d --build
+#
+# 部署后用手机浏览器打开：
+#   1) 首次登录微软小号 & 选 Xbox 主机: http://<你的黑群晖IP>:6080/vnc.html
+#   2) 手机端实时控制 & 土豆兄弟雷达:    http://<你的黑群晖IP>:8080
+
+services:
+  xbox-ai-partner:
+    build: .
+    image: xbox-ai-partner:local
+    container_name: xbox-ai-partner
+    restart: unless-stopped
+
+    # 关键 1：使用 host 网络，让 Xbox Remote Play WebRTC 走家庭千兆局域网直连（延迟最低！）
+    network_mode: host
+
+    # 关键 2：Chromium 跑视频流需要足够 /dev/shm；针对星际蜗牛 D 款 4GB 内存，512m 稳且省内存
+    shm_size: "512m"
+    mem_limit: "1800m"
+
+    environment:
+      - TZ=Asia/Shanghai
+      - WEB_PORT=8080
+      - VNC_PORT=6080
+      # J1900 低功耗优化：960x540 + 16-bit 色深 + 30Hz 手柄推送，显著降低 CPU 占用
+      - VNC_RESOLUTION=960x540x16
+      - XBOX_VIEWPORT_WIDTH=960
+      - XBOX_VIEWPORT_HEIGHT=540
+      - XBOX_CONTROL_HZ=30
+      - XBOX_REMOTE_PLAY_URL=https://www.xbox.com/remoteplay
+      # 可选：为 noVNC 登录页设置密码（留空则局域网免密）
+      - VNC_PASSWORD=
+      # 可选：如微软登录或后续使用 Gemini 需要走家里代理，请取消注释并改为你的局域网代理地址
+      # - HTTP_PROXY=http://192.168.1.2:7890
+      # - HTTPS_PROXY=http://192.168.1.2:7890
+      # - NO_PROXY=localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8
+
+    volumes:
+      # 持久化保存微软账号登录态与自定义本地 Bot 策略脚本
+      - ./data/browser-profile:/data/browser-profile
+      - ./data/custom_bots:/data/custom_bots
+
+    # 可选（如果你的黑群晖已正常加载 J1900 Intel 核显驱动，可取消以下两行注释开启硬件解码进一步降 CPU）：
+    # devices:
+    #   - /dev/dri:/dev/dri
