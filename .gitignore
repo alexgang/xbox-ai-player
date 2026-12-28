@@ -7,3 +7,8 @@ __pycache__/
 data/
 dist/
 build/
+.worktrees/
+logs/
+scripts/_xbox*.py
+docs/tasks/
+docs/HANDOFF_MINIMAX.md

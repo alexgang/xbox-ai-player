@@ -76,8 +76,8 @@
 
   <div class="card">
     <div class="row">
-      <button class="green" onclick="api('/api/start', {bot_mode: 'brotato', loop_hz: 16})">▶ 启动土豆兄弟 Bot</button>
-      <button class="amber" onclick="api('/api/pause')">⏸ 暂停</button>
+      <button class="green" onclick="api('/api/start', {bot_mode: ''})">▶ 启动土豆兄弟 Bot</button>
+      <button id="pauseBtn" class="amber" onclick="togglePause()">⏸ 暂停</button>
       <button class="red" onclick="api('/api/estop')">🛑 急停</button>
     </div>
     <div class="row" style="margin-top:8px;">
@@ -89,7 +89,7 @@
     <div class="row" style="justify-content:space-between;margin-bottom:8px;">
       <span class="section-title" style="margin:0;">实时 AI 视觉雷达</span>
       <label style="margin:0;gap:6px;align-items:center;">
-        <input id="radarToggle" type="checkbox" checked /> 显示势场向量叠加
+        <input id="radarToggle" type="checkbox" checked /> 显示轨迹雷达叠加
       </label>
     </div>
     <div class="radar-wrap">
@@ -121,14 +121,34 @@
 
   <div class="card">
     <div class="section-title">🥔 土豆兄弟参数实时微调</div>
-    <label><span>2P 角色光环颜色</span><span id="vColor">cyan</span></label>
+    <label><span>控制模式 / 角色光环颜色</span><span id="vColor">solo</span></label>
     <select id="pColor" onchange="pushParams()">
-      <option value="cyan">青色 (Cyan)</option>
+      <option value="solo">单人 1P (Solo 屏幕居中)</option>
+      <option value="cyan">青色 (Co-op 1P)</option>
+      <option value="orange">橙色 (Co-op 2P)</option>
+      <option value="purple">紫色 (Co-op 3P/4P)</option>
+      <option value="green">绿色 (Co-op 3P/4P)</option>
+      <option value="yellow">黄色 (Co-op 3P/4P)</option>
+      <option value="pink">粉色 (Co-op 3P/4P)</option>
       <option value="blue">蓝色 (Blue)</option>
-      <option value="yellow">黄色 (Yellow)</option>
-      <option value="purple">紫色 (Purple)</option>
-      <option value="green">绿色 (Green)</option>
       <option value="auto">自动追踪 (Auto)</option>
+    </select>
+
+    <label><span>合作人数（商店分屏列数）</span><span id="vCoopPlayers">自动</span></label>
+    <select id="pCoopPlayers" onchange="pushParams()">
+      <option value="0">自动识别 (2-4人)</option>
+      <option value="2">2 人合作</option>
+      <option value="3">3 人合作</option>
+      <option value="4">4 人合作</option>
+    </select>
+
+    <label><span>Bot 所在列位</span><span id="vCoopSlot">自动</span></label>
+    <select id="pCoopSlot" onchange="pushParams()">
+      <option value="0">自动按颜色匹配列</option>
+      <option value="1">1P (最左列)</option>
+      <option value="2">2P</option>
+      <option value="3">3P</option>
+      <option value="4">4P (最右列)</option>
     </select>
 
     <label><span>红叉/弹幕躲避权重（越大越保命）</span><span id="vDanger">2.8</span></label>
@@ -140,6 +160,10 @@
     <label style="margin-top:10px;">
       <span>商店界面自动按 A 确认/准备</span>
       <input id="pAutoShop" type="checkbox" onchange="pushParams()" />
+    </label>
+    <label style="margin-top:6px;">
+      <span>选人/选武器/选难度全自主</span>
+      <input id="pAutoStart" type="checkbox" onchange="pushParams()" />
     </label>
   </div>
 
@@ -154,12 +178,15 @@
       <button class="red" onclick="tap('B')">B 返回</button>
       <button class="amber" onclick="tap('X')">X 刷新/锁</button>
       <button class="slate" onclick="tap('Y')">Y</button>
+      <button class="green" style="grid-column: span 2;" onclick="hold('A', 1500)">🤝 长按 A 加入合作 (2P/3P/4P)</button>
+      <button class="amber" style="grid-column: span 2;" onclick="hold('MENU', 1500)">≡ 长按菜单加入合作</button>
     </div>
   </div>
 
   <script>
     let vncPort = 6080;
     let paramsLoaded = false;
+    let isPaused = false;
 
     async function api(url, body = null) {
       const opts = body
@@ -167,6 +194,15 @@
         : { method: "POST" };
       const res = await fetch(url, opts);
       return res.json();
+    }
+
+    async function togglePause() {
+      await api(isPaused ? "/api/resume" : "/api/pause");
+      refreshStatus();
+    }
+
+    async function hold(button, durationMs = 1500) {
+      await api("/api/manual/tap", { button, duration_ms: durationMs });
     }
 
     function openVnc() {
@@ -195,15 +231,23 @@
       const danger = parseFloat(document.getElementById("pDanger").value);
       const loot = parseFloat(document.getElementById("pLoot").value);
       const color = document.getElementById("pColor").value;
+      const coopPlayers = parseInt(document.getElementById("pCoopPlayers").value, 10) || 0;
+      const coopSlot = parseInt(document.getElementById("pCoopSlot").value, 10) || 0;
       const autoShop = document.getElementById("pAutoShop").checked;
+      const autoStart = document.getElementById("pAutoStart").checked;
       document.getElementById("vDanger").textContent = danger.toFixed(1);
       document.getElementById("vLoot").textContent = loot.toFixed(1);
       document.getElementById("vColor").textContent = color;
+      document.getElementById("vCoopPlayers").textContent = coopPlayers ? `${coopPlayers}P` : "自动";
+      document.getElementById("vCoopSlot").textContent = coopSlot ? `${coopSlot}P` : "自动";
       await api("/api/bot/params", {
         player_color: color,
+        coop_players: coopPlayers,
+        coop_slot: coopSlot,
         danger_weight: danger,
         loot_weight: loot,
         auto_shop: autoShop,
+        auto_start_run: autoStart,
       });
     }
 
@@ -228,6 +272,13 @@
         const res = await fetch("/api/status");
         const s = await res.json();
         vncPort = s.vnc_port || 6080;
+
+        isPaused = Boolean(s.paused);
+        const pauseBtn = document.getElementById("pauseBtn");
+        if (pauseBtn) {
+          pauseBtn.textContent = isPaused ? "▶ 继续" : "⏸ 暂停";
+          pauseBtn.className = isPaused ? "green" : "amber";
+        }
 
         const badge = document.getElementById("statusBadge");
         if (s.estop) {
@@ -260,7 +311,14 @@
           document.getElementById("vLoot").textContent = Number(s.params.loot_weight).toFixed(1);
           document.getElementById("pColor").value = s.params.player_color;
           document.getElementById("vColor").textContent = s.params.player_color;
+          const cp = s.params.coop_players || 0;
+          const cs = s.params.coop_slot || 0;
+          document.getElementById("pCoopPlayers").value = String(cp);
+          document.getElementById("vCoopPlayers").textContent = cp ? `${cp}P` : "自动";
+          document.getElementById("pCoopSlot").value = String(cs);
+          document.getElementById("vCoopSlot").textContent = cs ? `${cs}P` : "自动";
           document.getElementById("pAutoShop").checked = Boolean(s.params.auto_shop);
+          document.getElementById("pAutoStart").checked = Boolean(s.params.auto_start_run);
         }
       } catch (_) {}
     }

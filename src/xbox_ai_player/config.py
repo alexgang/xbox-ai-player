@@ -21,6 +21,10 @@ class AppConfig(BaseModel):
         default="https://www.xbox.com/remoteplay",
         description="Xbox Web Remote Play URL.",
     )
+    proxy_url: str | None = Field(
+        default=None,
+        description="Optional HTTP/SOCKS proxy URL for Chromium/Edge Remote Play egress.",
+    )
     browser_channel: BrowserChannel = Field(
         default="msedge",
         description="Windows 11 defaults to Edge (msedge) for hardware WebRTC decode.",
@@ -130,6 +134,7 @@ class AppConfig(BaseModel):
 
         return cls(
             remote_play_url=os.getenv("XBOX_REMOTE_PLAY_URL", "https://www.xbox.com/remoteplay"),
+            proxy_url=os.getenv("XBOX_BROWSER_PROXY", "").strip() or None,
             browser_channel=channel,
             profile_dir=profile_dir,
             coop_layout=layout,

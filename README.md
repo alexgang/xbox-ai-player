@@ -1,6 +1,27 @@
-# Xbox AI Player（Windows 11 · Web 串流虚拟手柄 · Gemini 双人合作实时动作）
+# Xbox AI Player（Windows 11 / 跨平台 · Web 串流虚拟手柄 · 本地全自主 Bot / Gemini 双人合作）
 
-通过 **Windows 11 + Microsoft Edge / Chrome 访问 `xbox.com/remoteplay` + 注入 W3C Standard Gamepad API**，让 **Gemini 多模态大模型** 作为你的 **2P AI 队友**，与你一起合作游玩 Xbox 主机上的实时动作游戏（**零额外硬件成本，无需采集卡，无需内核驱动**）。
+通过 **Microsoft Edge / Chrome / Chromium 访问 `xbox.com/remoteplay` + 注入 W3C Standard Gamepad API**，在 **零采集卡、零内核驱动** 条件下控制 Xbox 主机：既可运行 **v5.0 零云端大模型本地全自主《土豆兄弟》Bot（推荐）**，也可接入 **Gemini 多模态大模型** 作为 **2P AI 队友**。
+
+---
+
+## 运行模式选择与多设备部署
+
+| 模式 | 适用场景 | 核心文档 |
+| :--- | :--- | :--- |
+| **v5.0 本地 PC 零大模型 Bot（推荐）** | 任意 Windows / Linux / macOS 电脑直接跑《土豆兄弟》单人 & 2P/3P/4P 合作（`384×216` @ `25 Hz` OpenCV + 离线双语 `RapidOCR` + `SZMods-PotatoBot/build.gd` 构筑大脑，无需 NAS / Docker / API Key） | [docs/LOCAL_PC_SETUP.md](docs/LOCAL_PC_SETUP.md) |
+| **Gemini 多模态云端合作模式** | 《双人成行》《胡闹厨房》《土豆兄弟》《真人快打》实时语音/文字指挥合作（需配置 `GEMINI_API_KEY`） | 本文下方说明 |
+| **黑群晖 NAS（J1900 Docker）模式** | 低功耗 NAS 24h 容器托管 + noVNC 登录 + 手机控制台（`pip install .` 保持轻量镜像） | [docs/NAS_SYNOLOGY_J1900.md](docs/NAS_SYNOLOGY_J1900.md) |
+
+### v5.0 本地 PC 三步快速部署（Windows）
+
+```powershell
+git clone git@ssh.github.com:alexgang/xbox-ai-player.git
+cd xbox-ai-player
+.\scripts\setup_windows.ps1
+.\.venv\Scripts\python.exe scripts\run_local_windows.py
+```
+
+启动后访问 `http://127.0.0.1:8080` 查看雷达图、切换 Solo / 2P–4P 与调参。Linux/macOS 部署、代理参数、代码地图与回归测试详见 [docs/LOCAL_PC_SETUP.md](docs/LOCAL_PC_SETUP.md)；项目现状与演进规划详见 [docs/AUSTRA_REVIEW_SUMMARY.md](docs/AUSTRA_REVIEW_SUMMARY.md)。
 
 ---
 

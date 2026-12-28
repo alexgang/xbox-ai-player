@@ -29,12 +29,21 @@ class NasServiceManager:
         *,
         vnc_port: int = 6080,
         custom_bots_dir: Path | None = None,
+        default_loop_hz: float = 16.0,
     ) -> None:
         self.config = config
         self.vnc_port = vnc_port
-        self.custom_bots_dir = custom_bots_dir or Path(
-            os.getenv("XBOX_CUSTOM_BOTS_DIR", "/data/custom_bots")
-        )
+        self.default_loop_hz = float(default_loop_hz)
+        env_bots = os.getenv("XBOX_CUSTOM_BOTS_DIR")
+        if custom_bots_dir is not None:
+            self.custom_bots_dir = custom_bots_dir
+        elif env_bots:
+            self.custom_bots_dir = Path(env_bots)
+        else:
+            nas_dir = Path("/data/custom_bots")
+            self.custom_bots_dir = (
+                nas_dir if nas_dir.exists() else (Path.home() / ".xbox-ai-player" / "custom_bots")
+            )
 
         self._session: BrowserStreamSession | None = None
         self._backend: WebGamepadBackend | None = None
@@ -83,7 +92,7 @@ class NasServiceManager:
             await self._backend.connect()
             await self._scheduler.start()
 
-    async def start_bot(self, *, bot_mode: str | None = None, loop_hz: float = 16.0) -> dict[str, Any]:
+    async def start_bot(self, *, bot_mode: str | None = None, loop_hz: float | None = None) -> dict[str, Any]:
         """Start the local zero-latency bot loop."""
         await self.ensure_browser()
         assert self._safety is not None and self._scheduler is not None
@@ -99,9 +108,10 @@ class NasServiceManager:
         if self.bot_running:
             return self.get_status()
 
+        effective_hz = self.default_loop_hz if (loop_hz is None or loop_hz <= 0) else loop_hz
         self._running_bot = True
         self._loop_task = asyncio.create_task(
-            self._bot_loop(loop_hz=max(2.0, min(30.0, loop_hz))),
+            self._bot_loop(loop_hz=max(2.0, min(60.0, effective_hz))),
             name="nas-local-bot-loop",
         )
         return self.get_status()
@@ -213,6 +223,7 @@ class NasServiceManager:
                 "loot_count": t.loot_count,
                 "stick_vector": list(t.stick_vector),
                 "note": t.note,
+                "extra": dict(t.extra) if getattr(t, "extra", None) else {},
             }
             params = self._bot.get_params()
 

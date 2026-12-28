@@ -16,8 +16,8 @@ _INDEX_HTML_PATH = Path(__file__).with_name("index.html")
 
 
 class StartRequest(BaseModel):
-    bot_mode: str = "brotato"
-    loop_hz: float = 16.0
+    bot_mode: str = ""
+    loop_hz: float | None = None
 
 
 class CalloutRequest(BaseModel):

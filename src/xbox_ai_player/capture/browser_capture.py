@@ -102,6 +102,8 @@ class BrowserStreamSession:
         }
         if self.config.browser_channel in ("msedge", "chrome"):
             launch_kwargs["channel"] = self.config.browser_channel
+        if self.config.proxy_url:
+            launch_kwargs["proxy"] = {"server": self.config.proxy_url}
 
         self._context = await self._playwright.chromium.launch_persistent_context(
             **launch_kwargs
