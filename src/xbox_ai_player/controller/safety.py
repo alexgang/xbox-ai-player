@@ -84,12 +84,18 @@ class SafetyGuard(ControllerBackend):
 
     async def reset(self) -> None:
         neutral = GamepadState()
+        # Fail-closed: only record the neutral state after the backend (and in the
+        # browser backend, the in-page state readback) confirmed neutralization.
+        await self._backend.reset()
         self._last_applied_state = neutral
         self._last_command_ts = self._clock()
-        await self._backend.reset()
 
     async def set_overlay(self, info: dict[str, str]) -> None:
         await self._backend.set_overlay(info)
+
+    def latch_estop(self) -> None:
+        """Synchronously latch E-STOP (pure state flip, no I/O) so a slow backend cannot delay it."""
+        self._estop_active = True
 
     async def trigger_estop(self) -> None:
         """Activate emergency stop and immediately release all controller inputs."""

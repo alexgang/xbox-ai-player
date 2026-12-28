@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -64,6 +65,39 @@ def create_app(
     @app.get("/api/status")
     async def get_status() -> dict[str, Any]:
         return manager.get_status()
+
+    @app.get("/api/metrics")
+    async def get_metrics() -> dict[str, Any]:
+        return manager.get_metrics_snapshot()
+
+    @app.get("/api/metrics/timeline")
+    async def get_metrics_timeline(limit: int = Query(default=200, ge=1, le=2048)) -> dict[str, Any]:
+        records = manager.get_timeline_records(limit=limit)
+        return {"count": len(records), "records": records}
+
+    @app.get("/api/metrics/export/json")
+    async def export_metrics_json() -> Response:
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return Response(
+            content=manager.export_metrics_json_text(),
+            media_type="application/json",
+            headers={
+                "Content-Disposition": f'attachment; filename="xbox_ai_metrics_{stamp}.json"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/metrics/export/csv")
+    async def export_metrics_csv() -> Response:
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return Response(
+            content=manager.export_metrics_csv(),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="xbox_ai_timeline_{stamp}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.post("/api/browser/open")
     async def open_browser() -> dict[str, Any]:

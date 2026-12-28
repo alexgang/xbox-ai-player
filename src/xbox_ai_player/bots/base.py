@@ -25,6 +25,11 @@ class BotTelemetry:
     stick_vector: tuple[float, float] = (0.0, 0.0)
     note: str = ""
     extra: dict[str, Any] = field(default_factory=dict)
+    # Phase 2.0B pipeline timing breakdown (T1 -> T2 vision, T2 -> T3 decision).
+    vision_ms: float = 0.0
+    decision_ms: float = 0.0
+    ocr_inference_ms: float = 0.0
+    ocr_inference_ran: bool = False
 
 
 class LocalBotPolicy(BaseAgent):

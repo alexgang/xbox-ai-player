@@ -3510,6 +3510,8 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
     async def decide(self, obs: AgentObservation) -> ActionPlan:
         t0 = time.monotonic()
         t_perf = time.perf_counter()
+        ocr_calls_start = self._ocr.inference_calls
+        ocr_ms_start = self._ocr.total_inference_ms
         dt = max(0.01, min(0.35, t0 - self._last_ts))
         self._last_ts = t0
 
@@ -3524,6 +3526,8 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
                 self_pos=self._self_pos,
                 stick_vector=(0.0, 0.0),
                 note="no-video-stream",
+                vision_ms=round(proc_ms, 2),
+                decision_ms=0.0,
             )
             return ActionPlan(
                 situation="Waiting for Xbox Remote Play video stream",
@@ -3596,12 +3600,20 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
                 self._combat_accum_s = 0.0
             self._reset_combat_state()
 
+            t_menu_start = time.perf_counter()
             buttons, urgent, note, menu_info = self._plan_menu_action(
                 rgb,
                 t0,
                 arena_metrics,
                 full_rgb=cached_full_rgb,
                 full_jpeg=obs.current_frame.full_jpeg,
+            )
+            t_menu_end = time.perf_counter()
+            menu_vision_ms = (t_menu_start - t_perf) * 1000.0
+            menu_decision_ms = (t_menu_end - t_menu_start) * 1000.0
+            menu_ocr_ran = self._ocr.inference_calls > ocr_calls_start
+            menu_ocr_ms = (
+                self._ocr.total_inference_ms - ocr_ms_start if menu_ocr_ran else 0.0
             )
 
             if self.cfg.render_debug_overlay:
@@ -3645,6 +3657,10 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
                 loot_count=0,
                 stick_vector=(0.0, 0.0),
                 note=note,
+                vision_ms=round(menu_vision_ms, 3),
+                decision_ms=round(menu_decision_ms, 3),
+                ocr_inference_ms=round(menu_ocr_ms, 3),
+                ocr_inference_ran=menu_ocr_ran,
                 extra={
                     "menu_screen": menu_info["menu_screen"],
                     "focused": menu_info["focused"],
@@ -3990,6 +4006,7 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
         )
 
         # 6) Choose optimal direction via 17/18-direction Continuous-CPA planner
+        t_vision_done = time.perf_counter()
         danger_mult, loot_mult, bias_img = self._parse_callout_modifiers(obs.teammate_order)
         (
             chosen_dir,
@@ -4060,6 +4077,12 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
             }
 
         proc_ms = (time.perf_counter() - t_perf) * 1000.0
+        vision_ms = (t_vision_done - t_perf) * 1000.0
+        decision_ms = max(0.0, proc_ms - vision_ms)
+        combat_ocr_ran = self._ocr.inference_calls > ocr_calls_start
+        combat_ocr_ms = (
+            self._ocr.total_inference_ms - ocr_ms_start if combat_ocr_ran else 0.0
+        )
 
         self._telemetry = BotTelemetry(
             bot_name="brotato_v3_cpa",
@@ -4071,6 +4094,10 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
             loot_count=len(raw_loots),
             stick_vector=(out_lx, out_ly),
             note=tactic,
+            vision_ms=round(vision_ms, 3),
+            decision_ms=round(decision_ms, 3),
+            ocr_inference_ms=round(combat_ocr_ms, 3),
+            ocr_inference_ran=combat_ocr_ran,
             extra={
                 "health_est": round(self._health_ratio, 2),
                 "safe_dirs": safe_count,

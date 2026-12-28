@@ -79,6 +79,8 @@ pytest -v
 | `scripts/verify_v5_real_frames.py` | 离线实机截图回归与战斗延迟基准测试（支持可选 `--scratch-dir`） |
 | `tests/test_phase1_reliability.py` | Phase 1 & 1.1 全部 17 条可靠性回归测试 |
 | `tests/test_brotato_and_web.py` | Brotato 算法、OCR、Web API 核心 61 条单元测试 |
+| `src/xbox_ai_player/metrics.py` | Phase 2.0B `PerformanceMonitor`（Timeline T0–T5、Average/P50/P95/P99 聚合、KPI 评估、CSV/JSON 导出）、`PipelineContext`/`PipelineTimelineRecord`、`SystemMetricsSampler`（标准库 CPU/内存 + GPU 降级） |
+| `tests/test_phase2_metrics.py` | Phase 2.0B 性能监控回归（聚合、Timeline、导出接口、控制台、E-STOP 延迟指标、Bot 主循环埋点等 14 条） |
 
 ### 4.2 已落地的可靠性契约与 `/api/status` 字段
 - **Latched E-STOP + Fail-Closed 解锁**：触发 `POST /api/estop` 后，`manual_tap` / `start_bot` / `resume` 均返回 `HTTP 409`；`POST /api/estop/reset` 必须先确认手柄回中成功（或清理已断开会话）才解锁，回中失败时保持 `estop=true` 并返回 `HTTP 503`。
@@ -86,6 +88,59 @@ pytest -v
 - **双重 Watchdog + 决策过期保护**：浏览器端 `inject_gamepad.js` 独立维护 `lastControlHeartbeatMs`（`navigator.getGamepads()` 轮询绝不刷新心跳）；Python 调度器通过 `decision_timeout_s` 防止过期 AI 决策继续保活。
 - **浏览器取消清理与防溢出退避**：`BrowserStreamSession.start()` 捕获 `BaseException` 清理局部句柄；`ensure_browser()` 采用带上限增量退避 `_retry_delay_s = min(max, max(base, delay * 2))`；重连后触发 `on_session_reset()` 清空 `prev_frame` 与瞬态/OCR 缓存。
 - **`GET /api/status` 关键新增字段**：`control_state`、`neutralization_confirmed`、`control_generation`、`session_generation`、`stale_decision_drops`、`error_count`、`last_error`、`browser_reconnect_count`、`browser_retry_after_s`。
+
+### 4.3 Phase 2.0A 可靠性收尾契约（可靠性补丁，未改变外部 API 语义）
+- **三级回中确认（Command Sent / Command Executed / Controller State Verified）**：`WebGamepadBackend.reset()` 不再把“JS 表达式未抛异常”当作成功，而是要求页面内虚拟手柄对象存在、`reset()` 确实执行，并回读 `axes/buttons` 确认所有轴回中、所有按键释放；对象缺失、超时或回读仍非中立都会抛错。`SafetyGuard.reset()` 只在底层确认回中后才记录 neutral 状态。
+  - **注意**：这里的“已确认”仅指**浏览器端虚拟手柄状态已确认**，**不等于 Xbox 主机已确认收到或应用了输入**（主机侧确认需要主机/串流侧回执，当前项目不具备该能力）。
+- **E-STOP 锁存与手柄 I/O 解耦**：`stop_bot(estop=True)` 在持有任何锁或等待任何 Playwright I/O 之前同步锁存逻辑急停、递增控制代次、标记 SafetyGuard 急停；随后取消在途控制/连接任务（有界等待），再在超时限制内执行回中与 HUD 更新。回中超时/失败时保持锁存且 `neutralization_confirmed=false`；同时记录 `estop_latch_latency_ms` / `estop_neutralize_latency_ms` 供 Phase 2.0B 指标使用。浏览器端独立 JS Watchdog 仍作为最终兜底。
+- **清理失败保持急停**：`_cleanup_browser_locked()` 返回结构化结果（`scheduler_stopped` / `session_closed` / `neutralized` / `error`），失败的 session / scheduler 句柄会被保留以便重试；`reset_estop()` 在清理未成功时保持锁存、保留 `last_error` 并返回 HTTP 503，不会清空错误。
+- **Pause/Resume 版本化**：用户暂停意图以 `_comms.paused` 为准，`_pause_epoch` 记录每次暂停/恢复意图变化；`manual_tap()` 在暂停状态下仅临时解除执行门 `SafetyGuard.paused`，并在 `finally` 中仅当 `_pause_epoch`、控制代次与暂停意图均未变化时才恢复暂停，避免覆盖并发的 Resume。
+- **调度器有效期分离**：Active Step 与 Pending Plan 各自维护 `decision_deadline`；新计划只替换未来动作、不延长当前动作有效期；决策截止时间基于原始观测时间（`ActionPlan.observed_at` / `submit_plan(observed_ts=...)` + ttl），观测已过期的决策在执行前直接丢弃；正常完成的动作不再计入 `expired_plan_count`，仅丢弃尚未完成动作时计数。
+
+### 4.4 Phase 2.0B 端到端性能监控与 Baseline 采集基础设施
+> 本阶段只做埋点、聚合、控制台展示与导出，不改 OCR 同步/异步实现（2.1 才做异步化）。不引入第三方依赖；`BrotatoBotConfig` 默认参数保持不变。
+
+- **Pipeline Timeline（T0–T5）**：`src/xbox_ai_player/metrics.py` 定义 `PipelineContext` 与 `PipelineTimelineRecord`，`manager._bot_loop()` 在采帧/决策阶段填充 T0–T3，`PreemptiveActionScheduler._dispatch_state()` 在派发虚拟手柄时填充 T4–T5，并写入 `PerformanceMonitor`（有界 `deque`，默认保留最近 2048 条）。每条动作记录包含关联字段：
+  `frame_id`、`decision_id`、`control_generation`、`session_generation`、`capture_ms`、`vision_ms`、`decision_ms`、`scheduler_wait_ms`、`controller_dispatch_ms`、`observation_age_ms`、`action_applied`（另附 `t0_ts..t5_ts`、`drop_reason`）。
+  时间阶段：`T0 Video Frame Ready → T1 Capture Complete → T2 Vision Complete → T3 Decision Ready → T4 Action Scheduled → T5 Gamepad Applied`；`observation_age_ms = T5 - T0`。
+  在控制代次门控或调度器过期拒绝的决策也会写入 `action_applied=false` 的记录（`drop_reason=control_gate_rejected / scheduler_rejected`）。
+  时间戳统一使用高分辨率单调时钟 `time.perf_counter()`（Windows 上 `time.monotonic()` 仅约 15.6 ms 粒度，无法支撑 P95 ≤ 10 ms 级指标）。
+- **指标埋点（§5 2.0 列表 + reviewer 补充）**：
+  - 时序类（Average / P50 / P95 / P99 聚合）：`capture_latency_ms`、`capture_fps`、`combat_vision_latency_ms`、`decision_latency_ms`、`controller_dispatch_latency_ms`、`scheduler_jitter_ms`、`scheduler_wait_ms`、`ocr_inference_ms`、`local_pipeline_latency_ms`、`estop_latch_latency_ms`、`estop_neutralize_latency_ms`。
+  - 计数类：`stale_frame_count`、`browser_reconnect_count`、`stale_action_executed`、`incorrect_expiration_count`、`expired_plan_count`、`frames_captured`、`frames_dropped`、`ocr_inference_count`，并派生 `frame_drop_rate` / `frame_drop_percent` / `frame_drop_reasons`。
+  - 系统资源：`cpu_process_percent`、`memory_process_mb`、`memory_total_mb` / `memory_used_mb` / `memory_percent` 由标准库采集（Windows `ctypes`，POSIX `/proc`）；GPU 通过可选 `pynvml` 探测，不可用时 `gpu_utilization_percent=null` 且以 `gpu_note` 如实标注降级原因。
+  - `stale_frame_count`：决策就绪时观测年龄超过 `stale_frame_threshold_ms`（默认 500 ms）的帧计数；`stale_action_executed`：`action_applied=true` 且 `observation_age_ms` 超过同一阈值的动作计数（目标 0）。帧丢弃来源：浏览器断连、采集器不可用、采帧后会话切换。
+  - `incorrect_expiration_count`：调度器 `_record_expiration()` 仅在“未完成动作 + 实际超过 `decision_deadline`”时计入 `expired_plan_count`，其他情况计入 `incorrect_expiration_count`（目标 0）。
+  - `combat_vision_latency_ms` 与 `decision_latency_ms` 仅在战斗阶段计入（`BrotatoPotentialFieldBot.decide()` 通过 `BotTelemetry.vision_ms / decision_ms / ocr_inference_ms / ocr_inference_ran` 上报）；`decision_latency_ms` 为战斗感知之后的本地策略耗时；`ocr_inference_ms` 只在 RapidOCR 真正执行推理时记录（缓存命中/空白帧跳过不计）。
+- **KPI 目标与评估口径**（`GET /api/metrics` 的 `kpis` 字段逐项给出 `observed/status(pass|fail|insufficient_data)`）：延迟类按 **P95** 评估，Capture FPS 按 **P50（中位数）** 评估，计数类按累计值评估：
+  | KPI | 目标 | 指标 |
+  | :--- | :--- | :--- |
+  | Combat Capture FPS | ≥ 25 | `capture_fps.p50` |
+  | Combat Vision | P95 ≤ 30 ms | `combat_vision_latency_ms.p95` |
+  | Decision | P95 ≤ 10 ms | `decision_latency_ms.p95` |
+  | Controller Dispatch | P95 ≤ 15 ms | `controller_dispatch_latency_ms.p95` |
+  | Local Pipeline | P95 ≤ 100 ms | `local_pipeline_latency_ms.p95` |
+  | Scheduler Jitter | P95 ≤ 10 ms | `scheduler_jitter_ms.p95` |
+  | E-STOP 逻辑锁存 | P95 ≤ 50 ms | `estop_latch_latency_ms.p95` |
+  | 正常通信下回中确认 | P95 ≤ 150 ms | `estop_neutralize_latency_ms.p95` |
+  | Stale Action Executed | = 0 | `counters.stale_action_executed` |
+  | Incorrect Expiration Count | = 0 | `counters.incorrect_expiration_count` |
+- **统计聚合口径**：`MetricAggregate` 使用有界滚动窗口（默认每指标最近 4096 个样本）计算 Average / P50 / P95 / P99（线性插值分位数）及 min / max / last；`count` 为累计观测数。
+- **重要口径说明**：`Local Pipeline Latency` 仅统计**本地画面获取（T0）→ 浏览器虚拟手柄应用（T5）**的耗时，**不包含 Xbox 主机渲染、WebRTC 编解码与网络回传**，不能当作主机侧端到端延迟；“回中确认”仅确认浏览器端虚拟手柄状态，不等于 Xbox 主机已确认应用输入。
+- **Web 接口与控制台**：
+  - `GET /api/metrics`：返回完整指标聚合、计数、帧丢弃率、KPI 对比、系统资源占用与口径说明。
+  - `GET /api/metrics/timeline?limit=N`：返回最近 N 条 Pipeline Timeline 记录。
+  - `GET /api/metrics/export/json`：导出 JSON（`snapshot` 聚合/KPI/系统指标 + `timeline` 明细），响应头 `Content-Disposition: attachment`。
+  - `GET /api/metrics/export/csv`：导出 Timeline CSV（列：`frame_id, decision_id, control_generation, session_generation, capture_ms, vision_ms, decision_ms, scheduler_wait_ms, controller_dispatch_ms, observation_age_ms, action_applied, t0_ts..t5_ts, recorded_at_ts, drop_reason`），响应头 `Content-Disposition: attachment`。
+  - 导出数据只存在于 HTTP 响应中，不写入仓库跟踪文件。控制台 `index.html` 新增「📊 性能监控（Phase 2.0B）」卡片，展示 Capture FPS / Local Pipeline P95 / Combat Vision P95 / Decision P95 / Dispatch P95 / Jitter P95、帧丢弃率、陈旧帧、Stale Action、误过期、OCR P95、E-STOP 锁存/回中延迟、重连次数、CPU/内存/GPU 及 KPI 通过状态，并提供「⬇ 导出 JSON」「⬇ 导出 CSV」按钮。
+- **Baseline 采集场景（真实 Baseline 待用户在正常桌面会话登录 Xbox Remote Play 后采集）**：
+  1. 浏览器连接 Bot 停止（无 Bot 循环，仅串流画面与连接状态）
+  2. Solo 战斗 OCR OFF
+  3. Solo 战斗 OCR ON
+  4. 商店与升级界面
+  5. 2P 合作战斗
+  6. 断流 / 重连 / 急停
+  前提：必须在**正常桌面会话**（非 SSH Session 0 / 无头虚拟会话）采集（红线 5）；用户本人在浏览器中登录 Xbox Remote Play 并连接主机；每个场景稳定运行约 30–60 秒后导出 JSON/CSV；请求 `http://127.0.0.1:8080` 的脚本必须绕过系统代理（如 `urllib.request.ProxyHandler({})` / `curl.exe --noproxy "*"`）；采集结束后在 `GET /api/metrics` 核对 `kpis` 与 `notes`，导出文件仅保存在本地（勿提交到仓库）。
 
 ---
 
@@ -95,9 +150,8 @@ pytest -v
 
 ### Phase 2.0 — 端到端性能监控与 Baseline 采集（**必须先于 OCR 异步化**）
 > 原则：先在未做异步化前采集一份正常桌面会话的客观 Baseline，再做优化以量化收益。
-- 分段耗时埋点：`Capture Latency` / `Capture FPS`、`Combat Vision Latency`、`Local Decision Latency`、`Controller Dispatch Latency`、`OCR Inference Time`、`Scheduler Jitter`、`Frame Drop Rate`、`Stale Frame Count`、`Browser Reconnect Count`、`CPU / GPU / Memory Usage`。
-- 统计聚合：`Average / P50 / P95 / P99`。
-- Web Console 展示关键指标，并新增 **CSV / JSON 日志导出接口与按钮**。
+- **2.0B 基础设施已落地（见 4.4）**：Pipeline Timeline T0–T5、10 类指标 + E-STOP 锁存/回中延迟 + Stale Action Executed / Incorrect Expiration Count、Average/P50/P95/P99 聚合、KPI 对比、Web Console 展示与 CSV/JSON 导出接口及按钮。
+- **真实 Baseline 待采集**：必须在正常桌面会话（红线 5）且由用户在浏览器登录 Xbox Remote Play 后按 4.4 列出的 6 个场景采集；本轮未进行实机串流。
 
 ### Phase 2.1 — OCR 与重图像计算异步化
 - 将 `RapidOCR`（`brotato_bot.py` / `brotato_ocr.py`）与重图像处理移至独立 Worker Thread（`ThreadPoolExecutor` / `asyncio.to_thread`），避免阻塞 `asyncio` 主事件循环与 `60 Hz` 调度器。
@@ -136,7 +190,7 @@ pytest -v
 
 ### 常用开发命令（Windows PowerShell 5.1）
 ```powershell
-# 严格语法检查与全量回归（当前基线 90 passed）
+# 严格语法检查与全量回归（Phase 2.0A+2.0B 工作树基线 112 passed；历史基线 90 passed）
 .\.venv\Scripts\python.exe -W error::SyntaxWarning -m py_compile src\xbox_ai_player\capture\browser_capture.py src\xbox_ai_player\controller\scheduler.py src\xbox_ai_player\web\manager.py src\xbox_ai_player\web\server.py
 .\.venv\Scripts\pytest.exe -v
 

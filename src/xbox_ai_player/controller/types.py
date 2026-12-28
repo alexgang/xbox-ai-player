@@ -271,6 +271,10 @@ class ActionPlan(BaseModel):
         default_factory=list,
         description="1 to 5 micro-action slices covering the next ~400 to 1200ms.",
     )
+    observed_at: float | None = Field(
+        default=None,
+        description="Optional observation timestamp (monotonic seconds) the plan was derived from; used to expire stale decisions.",
+    )
 
     @field_validator("actions", mode="after")
     @classmethod

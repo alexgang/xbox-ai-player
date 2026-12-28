@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -50,6 +51,10 @@ class BrotatoOcrReader:
         self._diff_threshold = diff_threshold
         self._last_sig: np.ndarray | None = None
         self._last_boxes: list[OcrBox] = []
+        # Phase 2.0B OCR inference timing counters (cumulative, monotonic).
+        self.inference_calls: int = 0
+        self.total_inference_ms: float = 0.0
+        self.last_inference_ms: float = 0.0
 
     @property
     def available(self) -> bool:
@@ -95,6 +100,7 @@ class BrotatoOcrReader:
 
     def read_frame(self, rgb: np.ndarray, *, force: bool = False) -> list[OcrBox]:
         """Run OCR on an RGB frame, reusing cached boxes when static and skipping blank synthetic frames."""
+        self.last_inference_ms = 0.0
         if rgb.size == 0 or not self.available:
             return []
         sig = self._signature(rgb)
@@ -137,10 +143,17 @@ class BrotatoOcrReader:
         rh, rw, _ = rgb_run.shape
         # RapidOCR accepts BGR numpy arrays; convert RGB->BGR
         bgr = np.ascontiguousarray(rgb_run[:, :, ::-1])
+        t_infer_start = time.perf_counter()
         try:
             result, _elapse = engine(bgr)
         except Exception:
+            self.last_inference_ms = (time.perf_counter() - t_infer_start) * 1000.0
+            self.inference_calls += 1
+            self.total_inference_ms += self.last_inference_ms
             return []
+        self.last_inference_ms = (time.perf_counter() - t_infer_start) * 1000.0
+        self.inference_calls += 1
+        self.total_inference_ms += self.last_inference_ms
 
         boxes: list[OcrBox] = []
         if result:

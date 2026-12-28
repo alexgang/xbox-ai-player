@@ -56,7 +56,23 @@ class _FakePage:
     def close_now(self) -> None:
         self._closed = True
 
-    async def evaluate(self, _script: str, _arg: Any = None) -> Any:
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        # Minimal model of the injected in-page gamepad shim used by WebGamepadBackend.
+        if "pad.setState(payload)" in script or "pad.connect()" in script or "pad.heartbeat()" in script:
+            return True
+        if "pad.reset()" in script and "getState" in script:
+            return {
+                "executed": True,
+                "verified": True,
+                "axes": [0.0, 0.0, 0.0, 0.0],
+                "axes_neutral": True,
+                "buttons_neutral": True,
+                "pressed_buttons": [],
+                "nonzero_buttons": [],
+                "connected": True,
+            }
+        if "setOverlay" in script or "getState()" in script:
+            return None
         return None
 
 

@@ -185,7 +185,8 @@ class BrowserFrameCapturer:
 
     async def capture(self, *, coop_layout: CoopLayout | None = None) -> CapturedFrame:
         """Grab one resized JPEG frame, falling back to page screenshot if <video> isn't ready."""
-        now = time.monotonic()
+        # High-resolution monotonic timestamp (Windows time.monotonic has ~15.6ms granularity)
+        now = time.perf_counter()
         layout = coop_layout or self.config.coop_layout
         quality_float = max(0.3, min(0.95, self.config.jpeg_quality / 100.0))
 

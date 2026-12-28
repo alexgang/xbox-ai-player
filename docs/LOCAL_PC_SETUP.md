@@ -109,6 +109,31 @@ python scripts/run_local_windows.py --browser chromium
    - **锁存急停（Latched E-STOP）与 Fail-Closed 解锁**：状态机明确区分 `STOPPED` / `PAUSED` / `E-STOP` / `RUNNING`。触发 `POST /api/estop` 后，普通 `manual_tap`、`/api/resume`、`/api/start` 均返回 `409 Conflict` 且绝不会自动解除急停；引入 **Control Generation（控制代次）** 使跨 STOP/E-STOP/Reset/重连边界的旧请求与过期决策全部失效；调用 `POST /api/estop/reset` 时若手柄回中失败，保持急停锁存并返回 `HTTP 503`（`neutralization_confirmed=false`）。
    - **浏览器异常恢复与取消安全清理**：浏览器启动失败、任务取消（`asyncio.CancelledError`）或页面意外关闭时，`browser_connected` 安全返回 `False`、释放底层资源并记录 `last_error` 与 `error_count`；控制台区分「🔌 打开浏览器」（`POST /api/browser/open`）与「🔄 强制重连浏览器」（`POST /api/browser/reconnect`，先回中并清空旧帧/追踪/OCR 缓存），自动重连采用带上限的增量防溢出指数退避。
    - **双重 Watchdog + 决策过期保护**：保留 Python `SafetyGuard`（`watchdog_timeout_s=1.6`），调度器支持 `decision_timeout_s` 避免过期 AI 决策继续保活，同时在浏览器注入端 `inject_gamepad.js` 维护独立 JS Watchdog（`browser_watchdog_timeout_ms=800`，`navigator.getGamepads()` 轮询不刷新控制心跳），超时自动释放全部按键并回中摇杆。
+   - **Phase 2.0A 可靠性收尾**：① 回中需回读确认浏览器端虚拟手柄对象存在、所有轴回中、所有按键释放（区分 Command Sent / Command Executed / Controller State Verified），无法确认时保持急停且 `POST /api/estop/reset` 返回 `HTTP 503` 并在控制台显示原因；**该确认仅代表浏览器端状态已确认，不等于 Xbox 主机已确认收到输入**。② 急停锁存在等待任何锁/手柄 I/O 之前同步完成，不依赖普通控制 I/O 是否阻塞，回中有超时限制。③ 浏览器清理失败（scheduler/session 关闭失败）时保持急停并保留恢复错误，不会误清 `last_error`。④ 暂停状态下手动按键只临时解除执行门，不会覆盖并发触发的 Resume。⑤ 调度器 Active Step 与 Pending Plan 各自维护决策有效期，新计划不延长旧动作，基于观测时间过期的决策直接丢弃，正常完成的动作不再计入 `expired_plan_count`。
+   - **Phase 2.0B 性能监控基础设施**：控制台新增「📊 性能监控（Phase 2.0B）」卡片，展示 Pipeline Timeline（T0–T5）聚合指标（Average/P50/P95/P99）与 KPI 对比，并提供 **⬇ 导出 JSON / ⬇ 导出 CSV** 按钮（`GET /api/metrics/export/json`、`GET /api/metrics/export/csv`）；完整数据接口 `GET /api/metrics`、最近时间线 `GET /api/metrics/timeline?limit=N`。详见下方「4.1 性能监控与 Baseline 采集」。
+
+### 4.1 性能监控与 Baseline 采集（Phase 2.0B）
+
+- **指标口径**：埋点覆盖 `capture_latency_ms`、`capture_fps`、`combat_vision_latency_ms`、`decision_latency_ms`、`controller_dispatch_latency_ms`、`scheduler_jitter_ms`、`scheduler_wait_ms`、`ocr_inference_ms`、`local_pipeline_latency_ms`、`estop_latch_latency_ms`、`estop_neutralize_latency_ms`（均提供 Average / P50 / P95 / P99），以及 `stale_frame_count`、`browser_reconnect_count`、`stale_action_executed`、`incorrect_expiration_count`、`frame_drop_rate`、CPU / 内存 / GPU 占用。
+- **Pipeline Timeline T0–T5**：T0 Video Frame Ready → T1 Capture Complete → T2 Vision Complete → T3 Decision Ready → T4 Action Scheduled → T5 Gamepad Applied；每条动作记录带 `frame_id / decision_id / control_generation / session_generation / capture_ms / vision_ms / decision_ms / scheduler_wait_ms / controller_dispatch_ms / observation_age_ms / action_applied`，被拒绝的决策也会记录 `action_applied=false`。
+- **注意**：`Local Pipeline Latency` 只计算本地画面获取（T0）到浏览器虚拟手柄应用（T5），**不含 Xbox 主机渲染、WebRTC 编解码与网络回传**；“回中确认”仅确认浏览器端虚拟手柄状态，不代表 Xbox 主机已确认应用输入。GPU 指标优先通过可选 `pynvml` 采集，不可用时在 `gpu_note` 中如实标注降级，不引入新依赖。
+- **KPI 对比**（`GET /api/metrics` 的 `kpis` 字段给出当前 `observed/status`）：Combat Capture FPS ≥ 25（P50）、Combat Vision P95 ≤ 30 ms、Decision P95 ≤ 10 ms、Controller Dispatch P95 ≤ 15 ms、Local Pipeline P95 ≤ 100 ms、Scheduler Jitter P95 ≤ 10 ms、E-STOP 逻辑锁存 P95 ≤ 50 ms、正常通信下回中确认 P95 ≤ 150 ms、Stale Action Executed = 0、Incorrect Expiration Count = 0。
+- **导出接口用法**：控制台按钮直接下载；脚本访问 `http://127.0.0.1:8080` 时需绕过系统代理（红线 6），例如：
+  ```python
+  import urllib.request
+  opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+  with opener.open("http://127.0.0.1:8080/api/metrics/export/json") as r:
+      data = r.read()
+  ```
+  或在 PowerShell 使用 `curl.exe --noproxy "*" http://127.0.0.1:8080/api/metrics/export/csv -o timeline.csv`。导出内容只在 HTTP 响应/本地文件中，不写入仓库跟踪文件。
+- **真实 Baseline 采集场景（待用户在正常桌面会话登录 Xbox Remote Play 后执行）**：
+  1. 浏览器连接 Bot 停止
+  2. Solo 战斗 OCR OFF
+  3. Solo 战斗 OCR ON
+  4. 商店与升级界面
+  5. 2P 合作战斗
+  6. 断流 / 重连 / 急停
+  前提：必须在**正常桌面会话**采集（红线 5，不可用 SSH Session 0 / 无头虚拟会话）；需要用户本人在浏览器中登录 Xbox Remote Play 并连接主机；每个场景稳定运行约 30–60 秒后点击导出 JSON/CSV 并记录场景名；本轮未做实机串流，真实 Baseline 数值尚未采集。
 
 ---
 
@@ -119,9 +144,11 @@ python scripts/run_local_windows.py --browser chromium
 | `src/xbox_ai_player/bots/brotato_bot.py` | 势场走位、Continuous-CPA 预测、合作分屏列检测、UI 状态机与商店交互核心 |
 | `src/xbox_ai_player/bots/brotato_ocr.py` | 离线双语 `RapidOCR` 封装、画面语义分类、属性面板解析与 `BrotatoBuildBrain` 构筑大脑 |
 | `src/xbox_ai_player/capture/browser_capture.py` | Playwright 持久化浏览器会话、代理配置与帧采集 |
-| `src/xbox_ai_player/web/manager.py` | 后台 Bot 主循环（`default_loop_hz`）、参数热更新、自定义脚本热加载与状态遥测 |
-| `src/xbox_ai_player/web/server.py` | FastAPI 控制台 API（`/api/status`、`/api/start`、`/api/stop`、`/api/estop`、`/api/estop/reset`、`/api/browser/open`、`/api/browser/reconnect`、`/api/bot/params`、`/api/frame.jpg` 等） |
-| `src/xbox_ai_player/web/index.html` | 移动端/桌面端自适应 Web 控制台页面 |
+| `src/xbox_ai_player/metrics.py` | Phase 2.0B 性能监控：Pipeline Timeline（T0–T5）、Average/P50/P95/P99 聚合、KPI 评估、CSV/JSON 导出与系统资源采样 |
+| `src/xbox_ai_player/web/manager.py` | 后台 Bot 主循环（`default_loop_hz`）、性能埋点、参数热更新、自定义脚本热加载与状态遥测 |
+| `src/xbox_ai_player/web/server.py` | FastAPI 控制台 API（`/api/status`、`/api/metrics`、`/api/metrics/timeline`、`/api/metrics/export/json`、`/api/metrics/export/csv`、`/api/start`、`/api/stop`、`/api/estop`、`/api/estop/reset`、`/api/browser/open`、`/api/browser/reconnect`、`/api/bot/params`、`/api/frame.jpg` 等） |
+| `src/xbox_ai_player/web/index.html` | 移动端/桌面端自适应 Web 控制台页面（含性能监控卡片与 CSV/JSON 导出按钮） |
+| `tests/test_phase2_metrics.py` | Phase 2.0B 性能监控与导出接口回归测试 |
 | `scripts/run_local_windows.py` | 跨平台本地 PC v5.0 启动入口（无 NAS / 无 Docker） |
 | `scripts/verify_v5_real_frames.py` | 实机截图离线回归与战斗延迟基准测试脚本（支持 `--scratch-dir`） |
 | `tests/test_brotato_and_web.py` | 核心 Bot、OCR 决策与 Web API 单元测试套件 |

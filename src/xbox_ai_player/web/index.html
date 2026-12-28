@@ -117,6 +117,26 @@
   </div>
 
   <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+      <span class="section-title" style="margin:0;">📊 性能监控（Phase 2.0B）</span>
+      <div class="row" style="gap:6px;">
+        <button class="slate" style="min-height:32px;padding:6px 10px;font-size:12px;flex:0 0 auto;" onclick="exportMetrics('json')">⬇ 导出 JSON</button>
+        <button class="slate" style="min-height:32px;padding:6px 10px;font-size:12px;flex:0 0 auto;" onclick="exportMetrics('csv')">⬇ 导出 CSV</button>
+      </div>
+    </div>
+    <div id="metricsGrid" class="metrics" style="grid-template-columns: repeat(3, 1fr);">
+      <div class="metric"><div class="v" id="pmFps">-</div><div class="k">Capture FPS</div></div>
+      <div class="metric"><div class="v" id="pmLatency">-</div><div class="k">Pipeline P95</div></div>
+      <div class="metric"><div class="v" id="pmVision">-</div><div class="k">Combat Vision P95</div></div>
+      <div class="metric"><div class="v" id="pmDecision">-</div><div class="k">Decision P95</div></div>
+      <div class="metric"><div class="v" id="pmDispatch">-</div><div class="k">Dispatch P95</div></div>
+      <div class="metric"><div class="v" id="pmJitter">-</div><div class="k">Jitter P95</div></div>
+    </div>
+    <div id="kpiList" class="sub" style="margin-top:8px;font-size:11px;line-height:1.6;"></div>
+    <div id="metricsNote" class="sub" style="margin:6px 0 0;font-size:11px;"></div>
+  </div>
+
+  <div class="card">
     <div class="section-title">🗣️ 实时指挥 AI 队友（语音 / 快捷战术）</div>
     <div class="row" style="margin-bottom:8px;">
       <input id="calloutInput" type="text" placeholder="输入指令，如：保守躲避、疯狂吃材料、往左走..." style="flex:1 1 200px;" />
@@ -387,8 +407,68 @@
       img.src = `/api/frame.jpg?radar=${radar}&t=${Date.now()}`;
     }
 
+    function exportMetrics(format) {
+      window.location.href = `/api/metrics/export/${format}`;
+    }
+
+    function fmtMetric(value, unit = "") {
+      if (value === null || value === undefined || Number.isNaN(Number(value))) return "-";
+      return `${Number(value).toFixed(1)}${unit}`;
+    }
+
+    async function refreshMetrics() {
+      try {
+        const res = await fetch("/api/metrics");
+        const m = await res.json();
+        const metrics = m.metrics || {};
+        const counters = m.counters || {};
+        const pick = (name, stat) => (metrics[name] && metrics[name][stat] != null ? metrics[name][stat] : null);
+        const setText = (id, text) => {
+          const el = document.getElementById(id);
+          if (el) el.textContent = text;
+        };
+        setText("pmFps", fmtMetric(pick("capture_fps", "p50"), ""));
+        setText("pmLatency", fmtMetric(pick("local_pipeline_latency_ms", "p95"), "ms"));
+        setText("pmVision", fmtMetric(pick("combat_vision_latency_ms", "p95"), "ms"));
+        setText("pmDecision", fmtMetric(pick("decision_latency_ms", "p95"), "ms"));
+        setText("pmDispatch", fmtMetric(pick("controller_dispatch_latency_ms", "p95"), "ms"));
+        setText("pmJitter", fmtMetric(pick("scheduler_jitter_ms", "p95"), "ms"));
+
+        const kpis = m.kpis || {};
+        const sys = m.system || {};
+        const lines = [];
+        lines.push(
+          `帧丢弃率: ${fmtMetric(m.frame_drop_percent, "%")} · 陈旧帧: ${counters.stale_frame_count ?? 0}` +
+          ` · Stale Action: ${counters.stale_action_executed ?? 0} · 误过期: ${counters.incorrect_expiration_count ?? 0}` +
+          ` · OCR P95: ${fmtMetric(pick("ocr_inference_ms", "p95"), "ms")}`
+        );
+        lines.push(
+          `急停锁存 P95: ${fmtMetric(pick("estop_latch_latency_ms", "p95"), "ms")}` +
+          ` · 回中确认 P95: ${fmtMetric(pick("estop_neutralize_latency_ms", "p95"), "ms")}` +
+          ` · 重连次数: ${counters.browser_reconnect_count ?? 0}`
+        );
+        lines.push(
+          `CPU: ${fmtMetric(sys.cpu_process_percent, "%")} · 内存: ${fmtMetric(sys.memory_process_mb, "MB")}` +
+          ` · 系统内存: ${fmtMetric(sys.memory_percent, "%")}` +
+          ` · GPU: ${sys.gpu_utilization_percent != null ? fmtMetric(sys.gpu_utilization_percent, "%") : "不可用（降级）"}`
+        );
+        const icon = (status) => (status === "pass" ? "✅" : status === "fail" ? "❌" : "⏳");
+        lines.push(
+          Object.values(kpis)
+            .map((k) => `${icon(k.status)} ${k.label}（当前 ${k.observed != null ? k.observed : "-"}）`)
+            .join(" · ")
+        );
+        const kpiList = document.getElementById("kpiList");
+        if (kpiList) kpiList.textContent = lines.join(" ");
+        const note = document.getElementById("metricsNote");
+        if (note) note.textContent = (m.notes && m.notes[0]) || "";
+      } catch (_) {}
+    }
+
     refreshStatus();
+    refreshMetrics();
     setInterval(refreshStatus, 800);
+    setInterval(refreshMetrics, 1500);
     setInterval(refreshFrame, 350);
   </script>
 </body>
