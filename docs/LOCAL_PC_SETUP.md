@@ -23,7 +23,7 @@
 
 ```powershell
 # 1. 克隆仓库
-git clone git@ssh.github.com:alexgang/xbox-ai-player.git
+git clone https://github.com/alexgang/xbox-ai-player.git
 cd xbox-ai-player
 
 # 2. 一键创建 .venv 并安装 v5.0 完整依赖（含 OpenCV + RapidOCR + pytest）
@@ -44,7 +44,7 @@ python -m venv .venv
 ### Linux / macOS（使用 Playwright Chromium）
 
 ```bash
-git clone git@ssh.github.com:alexgang/xbox-ai-player.git
+git clone https://github.com/alexgang/xbox-ai-player.git
 cd xbox-ai-player
 
 python3 -m venv .venv

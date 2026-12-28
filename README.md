@@ -15,7 +15,7 @@
 ### v5.0 本地 PC 三步快速部署（Windows）
 
 ```powershell
-git clone git@ssh.github.com:alexgang/xbox-ai-player.git
+git clone https://github.com/alexgang/xbox-ai-player.git
 cd xbox-ai-player
 .\scripts\setup_windows.ps1
 .\.venv\Scripts\python.exe scripts\run_local_windows.py
