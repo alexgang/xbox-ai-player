@@ -21,7 +21,7 @@ cd xbox-ai-player
 .\.venv\Scripts\python.exe scripts\run_local_windows.py
 ```
 
-启动后访问 `http://127.0.0.1:8080` 查看雷达图、切换 Solo / 2P–4P 与调参。Linux/macOS 部署、代理参数、代码地图与回归测试详见 [docs/LOCAL_PC_SETUP.md](docs/LOCAL_PC_SETUP.md)；项目现状与演进规划详见 [docs/AUSTRA_REVIEW_SUMMARY.md](docs/AUSTRA_REVIEW_SUMMARY.md)。
+启动后访问 `http://127.0.0.1:8080` 查看雷达图、切换 Solo / 2P–4P 与调参。Linux/macOS 部署、代理参数、代码地图与回归测试详见 [docs/LOCAL_PC_SETUP.md](docs/LOCAL_PC_SETUP.md)；跨机器接手开发与 Phase 2/3 路线图详见 [docs/AGENT_HANDOFF.md](docs/AGENT_HANDOFF.md)；项目现状与演进规划详见 [docs/AUSTRA_REVIEW_SUMMARY.md](docs/AUSTRA_REVIEW_SUMMARY.md)。
 
 ---
 

@@ -156,5 +156,6 @@ pip install -e ".[local,dev]"
 
 ## 6. 相关文档
 
+- 跨机器接手开发与 Phase 2/3 路线图：[AGENT_HANDOFF.md](AGENT_HANDOFF.md)
 - 项目架构评审与后续演进方向（YOLO / 图标 pHash / 采集卡对比）：[AUSTRA_REVIEW_SUMMARY.md](AUSTRA_REVIEW_SUMMARY.md)
 - 黑群晖 NAS（J1900 Docker）历史部署方案：[NAS_SYNOLOGY_J1900.md](NAS_SYNOLOGY_J1900.md)
