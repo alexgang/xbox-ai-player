@@ -57,6 +57,11 @@ class PreemptiveActionScheduler:
         queued future steps while letting a nearly-finished active step complete cleanly.
         """
         async with self._lock:
+            if self._controller.estop_active:
+                self._queue.clear()
+                self._active_step = None
+                self._active_step_end_ts = 0.0
+                return
             self._current_tactic = plan.tactic or self._current_tactic
             if plan.urgent or self._active_step is None:
                 self._queue.clear()
@@ -105,6 +110,14 @@ class PreemptiveActionScheduler:
             await self._advance_locked(self._clock())
 
     async def _advance_locked(self, now: float) -> None:
+        if self._controller.estop_active:
+            self._queue.clear()
+            self._active_step = None
+            self._active_step_end_ts = 0.0
+            if not self._controller.last_applied_state.is_neutral():
+                await self._controller.reset()
+            return
+
         # Check if current step finished
         if self._active_step is not None and now >= self._active_step_end_ts:
             self._active_step = None

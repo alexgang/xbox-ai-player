@@ -96,6 +96,12 @@ class AppConfig(BaseModel):
         le=10.0,
         description="Auto-neutralize all sticks/buttons if no active command ticks within timeout.",
     )
+    browser_watchdog_timeout_ms: int = Field(
+        default=800,
+        ge=150,
+        le=5000,
+        description="Independent browser-side JS gamepad watchdog timeout in milliseconds.",
+    )
     allow_guide_button: bool = Field(
         default=False,
         description="Keep False so AI cannot open Xbox Guide / Store / System settings.",

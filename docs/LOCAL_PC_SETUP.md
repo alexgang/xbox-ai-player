@@ -104,7 +104,11 @@ python scripts/run_local_windows.py --browser chromium
    - 实时查看雷达叠加画面与状态遥测（`phase` / `process_ms` / `threat_count` / `menu_screen` / `cards_summary`）；
    - 切换 Solo 与 2P/3P/4P 合作槽位、颜色与自动开局开关；
    - 在线调整权重参数、手动点按 `A/B/X/Y` 或方向键、一键暂停 / 恢复 / 急停（E-STOP）。
-3. **默认安全保护**：不传 `--auto-run` 时，服务启动后默认处于 `paused=True` 状态，方便先确认串流画面与手柄连接正常，再在控制台点击「▶ 启动土豆兄弟 Bot」或「恢复」。
+3. **默认安全保护与 Phase 1 可靠性增强**：
+   - 不传 `--auto-run` 时，服务启动后默认处于 `paused=True` 状态，方便先确认串流画面与手柄连接正常，再在控制台点击「▶ 启动 Bot」或「继续」。
+   - **锁存急停（Latched E-STOP）**：状态机明确区分 `STOPPED` / `PAUSED` / `E-STOP` / `RUNNING`。触发 `POST /api/estop` 后，普通 `manual_tap`、`/api/resume`、`/api/start` 均返回 `409 Conflict` 且绝不会自动解除急停，必须显式调用 `POST /api/estop/reset`（控制台「🔓 解除急停 (Reset E-STOP)」按钮）后才恢复控制，并确保急停前遗留动作不会重放。
+   - **浏览器异常恢复**：浏览器启动失败或页面意外关闭时，`browser_connected` 安全返回 `False`、释放底层资源并记录 `last_error`；支持通过 `POST /api/browser/open` 或 `POST /api/browser/reconnect` 无重启重连（自动重连带指数退避）。
+   - **双重 Watchdog**：保留 Python `SafetyGuard`（`watchdog_timeout_s=1.6`），同时在浏览器注入端 `inject_gamepad.js` 新增独立 JS Watchdog（`browser_watchdog_timeout_ms=800`，`navigator.getGamepads()` 轮询不刷新控制心跳），超时自动释放全部按键并回中摇杆。
 
 ---
 
@@ -116,7 +120,7 @@ python scripts/run_local_windows.py --browser chromium
 | `src/xbox_ai_player/bots/brotato_ocr.py` | 离线双语 `RapidOCR` 封装、画面语义分类、属性面板解析与 `BrotatoBuildBrain` 构筑大脑 |
 | `src/xbox_ai_player/capture/browser_capture.py` | Playwright 持久化浏览器会话、代理配置与帧采集 |
 | `src/xbox_ai_player/web/manager.py` | 后台 Bot 主循环（`default_loop_hz`）、参数热更新、自定义脚本热加载与状态遥测 |
-| `src/xbox_ai_player/web/server.py` | FastAPI 控制台 API（`/api/status`、`/api/start`、`/api/bot/params`、`/api/frame.jpg` 等） |
+| `src/xbox_ai_player/web/server.py` | FastAPI 控制台 API（`/api/status`、`/api/start`、`/api/stop`、`/api/estop`、`/api/estop/reset`、`/api/browser/open`、`/api/browser/reconnect`、`/api/bot/params`、`/api/frame.jpg` 等） |
 | `src/xbox_ai_player/web/index.html` | 移动端/桌面端自适应 Web 控制台页面 |
 | `scripts/run_local_windows.py` | 跨平台本地 PC v5.0 启动入口（无 NAS / 无 Docker） |
 | `scripts/verify_v5_real_frames.py` | 实机截图离线回归与战斗延迟基准测试脚本（支持 `--scratch-dir`） |
@@ -125,8 +129,9 @@ python scripts/run_local_windows.py --browser chromium
 ### 运行单元测试与离线回归
 
 ```powershell
-# 运行全量单元测试（当前 61 条用例）
-.\.venv\Scripts\pytest.exe tests\test_brotato_and_web.py -v
+# 运行全量单元测试（含 Phase 1 可靠性回归测试）
+# 说明：Playwright E2E 测试（test_browser_gamepad_e2e.py / test_phase1_reliability.py）需提前执行一次 .\.venv\Scripts\playwright.exe install chromium
+.\.venv\Scripts\pytest.exe -v
 
 # 语法与警告检查
 .\.venv\Scripts\python.exe -W error::SyntaxWarning -m py_compile scripts\run_local_windows.py scripts\verify_v5_real_frames.py src\xbox_ai_player\bots\brotato_bot.py src\xbox_ai_player\bots\brotato_ocr.py src\xbox_ai_player\web\manager.py src\xbox_ai_player\web\server.py

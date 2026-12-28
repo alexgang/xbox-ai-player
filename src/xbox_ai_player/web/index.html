@@ -65,6 +65,12 @@
     }
     .dpad { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 8px; }
     .section-title { font-size: 13px; font-weight: 700; color: #93c5fd; margin: 0 0 8px; }
+    .err-banner {
+      display: none; margin-top: 8px; padding: 8px 10px; border-radius: 8px;
+      background: rgba(239,68,68,.16); border: 1px solid rgba(239,68,68,.45);
+      color: #fecaca; font-size: 12px; word-break: break-word;
+    }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
   </style>
 </head>
 <body>
@@ -76,13 +82,19 @@
 
   <div class="card">
     <div class="row">
-      <button class="green" onclick="api('/api/start', {bot_mode: ''})">▶ 启动土豆兄弟 Bot</button>
+      <button id="startBtn" class="green" onclick="api('/api/start', {bot_mode: ''})">▶ 启动 Bot</button>
       <button id="pauseBtn" class="amber" onclick="togglePause()">⏸ 暂停</button>
-      <button class="red" onclick="api('/api/estop')">🛑 急停</button>
+      <button class="slate" onclick="api('/api/stop')">⏹ 停止</button>
+      <button class="red" onclick="api('/api/estop')">🛑 急停 (E-STOP)</button>
+    </div>
+    <div class="row" style="margin-top:8px;">
+      <button id="resetEstopBtn" class="slate" onclick="api('/api/estop/reset')" disabled>🔓 解除急停 (Reset E-STOP)</button>
+      <button class="slate" onclick="api('/api/browser/open')">🔌 连接/重连浏览器</button>
     </div>
     <div class="row" style="margin-top:8px;">
       <button class="slate" onclick="openVnc()">🖥️ 打开 noVNC 登录微软账号 / 选主机</button>
     </div>
+    <div id="errBanner" class="err-banner"></div>
   </div>
 
   <div class="card">
@@ -188,12 +200,35 @@
     let paramsLoaded = false;
     let isPaused = false;
 
+    let lastActionError = "";
+
+    function showBanner(msg) {
+      const el = document.getElementById("errBanner");
+      if (!el) return;
+      if (msg) {
+        el.textContent = msg;
+        el.style.display = "block";
+      } else {
+        el.textContent = "";
+        el.style.display = "none";
+      }
+    }
+
     async function api(url, body = null) {
       const opts = body
         ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
         : { method: "POST" };
       const res = await fetch(url, opts);
-      return res.json();
+      let data = {};
+      try { data = await res.json(); } catch (_) {}
+      if (!res.ok) {
+        lastActionError = `操作失败 (${res.status}): ${data.detail || res.statusText}`;
+        showBanner(lastActionError);
+      } else {
+        lastActionError = "";
+      }
+      refreshStatus();
+      return data;
     }
 
     async function togglePause() {
@@ -274,26 +309,47 @@
         vncPort = s.vnc_port || 6080;
 
         isPaused = Boolean(s.paused);
+        const isEstop = Boolean(s.estop);
         const pauseBtn = document.getElementById("pauseBtn");
         if (pauseBtn) {
           pauseBtn.textContent = isPaused ? "▶ 继续" : "⏸ 暂停";
           pauseBtn.className = isPaused ? "green" : "amber";
+          pauseBtn.disabled = isEstop && isPaused;
+        }
+        const startBtn = document.getElementById("startBtn");
+        if (startBtn) startBtn.disabled = isEstop;
+        const resetEstopBtn = document.getElementById("resetEstopBtn");
+        if (resetEstopBtn) {
+          resetEstopBtn.disabled = !isEstop;
+          resetEstopBtn.className = isEstop ? "amber" : "slate";
         }
 
         const badge = document.getElementById("statusBadge");
-        if (s.estop) {
-          badge.textContent = "E-STOP 急停";
+        const cState = s.control_state || (isEstop ? "E-STOP" : (isPaused ? "PAUSED" : (s.bot_running ? "RUNNING" : "STOPPED")));
+        if (cState === "E-STOP") {
+          badge.textContent = "E-STOP 急停 (已锁存)";
           badge.className = "pill err";
-        } else if (s.paused) {
-          badge.textContent = "已暂停";
+        } else if (cState === "PAUSED") {
+          badge.textContent = "PAUSED 已暂停";
           badge.className = "pill warn";
-        } else if (s.bot_running) {
-          badge.textContent = `运行中 (${s.bot_mode})`;
+        } else if (cState === "RUNNING") {
+          badge.textContent = `RUNNING (${s.bot_mode})`;
           badge.className = "pill on";
         } else {
-          badge.textContent = s.browser_connected ? "浏览器就绪" : "待启动";
+          badge.textContent = s.browser_connected ? "STOPPED (浏览器就绪)" : "STOPPED (未连接)";
           badge.className = "pill";
         }
+
+        const statusNotes = [];
+        if (lastActionError) statusNotes.push(lastActionError);
+        if (s.last_error) statusNotes.push(`系统错误: ${s.last_error}`);
+        if (!s.browser_connected && s.browser_retry_after_s > 0) {
+          statusNotes.push(`重连退避: ${s.browser_retry_after_s}s`);
+        }
+        if (s.browser_reconnect_count > 0) {
+          statusNotes.push(`重连次数: ${s.browser_reconnect_count}`);
+        }
+        showBanner(statusNotes.join(" | "));
 
         const t = s.telemetry || {};
         document.getElementById("mPhase").textContent = t.phase || "-";

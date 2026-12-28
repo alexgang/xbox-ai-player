@@ -36,9 +36,11 @@ cd xbox-ai-player
 3. **实时人类队友指挥通道**：
    - 游玩时在终端直接输入中文或英文指令（例如 `过来帮我拉右边开关`、`先躲开别贪刀`、`过来救我`），下一轮推理立刻响应；
    - 支持 `/pause`、`/resume`、`/layout left|right|top|bottom|shared`、`/clear`、`/stop`。
-4. **多重安全守护**：
+4. **多重安全守护（Phase 1 可靠性增强）**：
    - 默认屏蔽 Xbox `GUIDE`（西瓜）键，防止 AI 误触商店/系统设置；
-   - 内置 **1.6s 看门狗自动回中**，任何异常/超时/退出都会立刻释放所有按键。
+   - **锁存急停（Latched E-STOP）**：急停后普通按键 / Resume / Start 均不可自动解除，必须显式调用 Reset E-STOP（`POST /api/estop/reset`）并丢弃遗留动作；
+   - **双重 Watchdog**：Python 端 `SafetyGuard`（`1.6s`）+ 浏览器端独立 JS Watchdog（`browser_watchdog_timeout_ms=800`，`getGamepads()` 轮询不刷新控制心跳），异常断开/阻塞自动回中所有摇杆与按键；
+   - **浏览器启动与断线自愈**：原子化初始化与资源清理，支持异常后无重启重连（`POST /api/browser/open` / `POST /api/browser/reconnect`）与指数退避。
 
 ---
 

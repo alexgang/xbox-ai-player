@@ -20,6 +20,10 @@ from xbox_ai_player.controller.web_gamepad import WebGamepadBackend
 from xbox_ai_player.coop_comms import CoopCommandBus
 
 
+class EmergencyStopActiveError(RuntimeError):
+    """Raised when an operation attempts to actuate controls while E-STOP is latched."""
+
+
 class NasServiceManager:
     """Manages persistent Xbox Remote Play browser + zero-latency local bot loop on NAS."""
 
@@ -30,10 +34,16 @@ class NasServiceManager:
         vnc_port: int = 6080,
         custom_bots_dir: Path | None = None,
         default_loop_hz: float = 16.0,
+        reconnect_base_delay_s: float = 1.0,
+        reconnect_max_delay_s: float = 30.0,
+        clock: Any = time.monotonic,
     ) -> None:
         self.config = config
         self.vnc_port = vnc_port
         self.default_loop_hz = float(default_loop_hz)
+        self._clock = clock
+        self._reconnect_base_delay_s = max(0.05, float(reconnect_base_delay_s))
+        self._reconnect_max_delay_s = max(self._reconnect_base_delay_s, float(reconnect_max_delay_s))
         env_bots = os.getenv("XBOX_CUSTOM_BOTS_DIR")
         if custom_bots_dir is not None:
             self.custom_bots_dir = custom_bots_dir
@@ -57,50 +67,163 @@ class NasServiceManager:
 
         self._loop_task: asyncio.Task[None] | None = None
         self._running_bot: bool = False
+        self._estop_latched: bool = False
         self._cycle_count: int = 0
         self._actual_hz: float = 0.0
         self._last_raw_jpeg: bytes | None = None
         self._last_error: str | None = None
+        self._reconnect_failures: int = 0
+        self._next_retry_ts: float = 0.0
+        self._browser_reconnect_count: int = 0
+        self._had_browser_before: bool = False
         self._lock = asyncio.Lock()
 
     @property
+    def estop_active(self) -> bool:
+        return self._estop_latched or (self._safety is not None and self._safety.estop_active)
+
+    @property
     def browser_connected(self) -> bool:
-        return self._session is not None and not self._session.page.is_closed()
+        session = self._session
+        if session is None:
+            return False
+        try:
+            is_conn = getattr(session, "is_connected", None)
+            if isinstance(is_conn, bool):
+                return is_conn
+            return not session.page.is_closed()
+        except Exception:
+            return False
 
     @property
     def bot_running(self) -> bool:
         return self._running_bot and self._loop_task is not None and not self._loop_task.done()
 
-    async def ensure_browser(self, *, url: str | None = None) -> None:
-        """Start the persistent Chromium session inside Xvfb if not already open."""
+    @property
+    def control_state(self) -> str:
+        if self.estop_active:
+            return "E-STOP"
+        if self._comms.paused:
+            return "PAUSED"
+        if self.bot_running:
+            return "RUNNING"
+        return "STOPPED"
+
+    async def _cleanup_browser_locked(self) -> None:
+        scheduler = self._scheduler
+        session = self._session
+        self._session = None
+        self._backend = None
+        self._safety = None
+        self._scheduler = None
+        self._capturer = None
+        if scheduler is not None:
+            try:
+                await scheduler.stop()
+            except Exception:
+                pass
+        if session is not None:
+            try:
+                await session.close()
+            except Exception:
+                pass
+
+    async def ensure_browser(self, *, url: str | None = None, respect_backoff: bool = False) -> bool:
+        """Start the persistent browser session atomically with cleanup and backoff."""
         async with self._lock:
             if self.browser_connected:
-                return
-            self._session = BrowserStreamSession(self.config)
-            page = await self._session.start(url=url)
-            self._backend = WebGamepadBackend(page)
-            self._safety = SafetyGuard(
-                self._backend,
-                allow_guide_button=self.config.allow_guide_button,
-                watchdog_timeout_s=self.config.watchdog_timeout_s,
-            )
-            self._scheduler = PreemptiveActionScheduler(
-                self._safety,
-                tick_hz=self.config.control_tick_hz,
-            )
-            self._capturer = BrowserFrameCapturer(page, self.config)
-            await self._backend.connect()
-            await self._scheduler.start()
+                return True
+
+            if self._session is not None or self._scheduler is not None:
+                await self._cleanup_browser_locked()
+
+            if respect_backoff and self._clock() < self._next_retry_ts:
+                return False
+
+            session = BrowserStreamSession(self.config)
+            scheduler: PreemptiveActionScheduler | None = None
+            try:
+                page = await session.start(url=url)
+                backend = WebGamepadBackend(page)
+                safety = SafetyGuard(
+                    backend,
+                    allow_guide_button=self.config.allow_guide_button,
+                    watchdog_timeout_s=self.config.watchdog_timeout_s,
+                )
+                scheduler = PreemptiveActionScheduler(
+                    safety,
+                    tick_hz=self.config.control_tick_hz,
+                )
+                capturer = BrowserFrameCapturer(page, self.config)
+                if self._estop_latched:
+                    await safety.trigger_estop()
+                if self._comms.paused:
+                    await safety.set_paused(True)
+                await backend.connect()
+                await scheduler.start()
+            except Exception as exc:
+                if scheduler is not None:
+                    try:
+                        await scheduler.stop()
+                    except Exception:
+                        pass
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+                self._session = None
+                self._backend = None
+                self._safety = None
+                self._scheduler = None
+                self._capturer = None
+                self._last_error = f"{type(exc).__name__}: {exc}"
+                self._reconnect_failures += 1
+                delay = min(
+                    self._reconnect_max_delay_s,
+                    self._reconnect_base_delay_s * (2 ** (self._reconnect_failures - 1)),
+                )
+                self._next_retry_ts = self._clock() + delay
+                raise
+
+            self._session = session
+            self._backend = backend
+            self._safety = safety
+            self._scheduler = scheduler
+            self._capturer = capturer
+            self._last_error = None
+            self._reconnect_failures = 0
+            self._next_retry_ts = 0.0
+            if self._had_browser_before:
+                self._browser_reconnect_count += 1
+            self._had_browser_before = True
+            return True
+
+    async def reconnect_browser(
+        self,
+        *,
+        url: str | None = None,
+        respect_backoff: bool = False,
+    ) -> dict[str, Any]:
+        """Force-close any existing/stale browser session and start a fresh one."""
+        async with self._lock:
+            if self._session is not None or self._scheduler is not None:
+                await self._cleanup_browser_locked()
+        await self.ensure_browser(url=url, respect_backoff=respect_backoff)
+        return self.get_status()
 
     async def start_bot(self, *, bot_mode: str | None = None, loop_hz: float | None = None) -> dict[str, Any]:
-        """Start the local zero-latency bot loop."""
+        """Start the local zero-latency bot loop. Never auto-clears a latched E-STOP."""
+        if self.estop_active:
+            raise EmergencyStopActiveError(
+                "Emergency stop is latched. Call /api/estop/reset explicitly before starting."
+            )
+
         await self.ensure_browser()
         assert self._safety is not None and self._scheduler is not None
 
         if bot_mode and bot_mode != self._bot_mode:
             self.select_bot(bot_mode)
 
-        self._safety.clear_estop()
         await self._safety.set_paused(False)
         self._comms.handle_line("/resume")
         self._last_error = None
@@ -119,6 +242,11 @@ class NasServiceManager:
     async def stop_bot(self, *, estop: bool = False) -> dict[str, Any]:
         """Stop the local bot loop and neutralize all virtual gamepad inputs."""
         self._running_bot = False
+        if estop:
+            self._estop_latched = True
+        else:
+            self._comms.handle_line("/resume")
+
         if self._loop_task is not None:
             self._loop_task.cancel()
             try:
@@ -128,28 +256,69 @@ class NasServiceManager:
             self._loop_task = None
 
         if self._scheduler is not None:
-            await self._scheduler.clear_and_neutralize()
+            try:
+                await self._scheduler.clear_and_neutralize()
+            except Exception:
+                pass
         if self._safety is not None:
-            if estop:
-                await self._safety.trigger_estop()
-            else:
+            try:
+                if estop:
+                    await self._safety.trigger_estop()
+                else:
+                    await self._safety.set_paused(False)
+                    await self._safety.reset()
+                await self._safety.set_overlay(
+                    {
+                        "status": "E-STOP" if estop else "STOPPED",
+                        "tactic": "controller centered",
+                        "callout": "-",
+                        "latency": "-",
+                    }
+                )
+            except Exception:
+                pass
+        return self.get_status()
+
+    async def reset_estop(self) -> dict[str, Any]:
+        """Explicitly clear latched E-STOP, drop any stale actions, and leave bot STOPPED."""
+        if self._scheduler is not None:
+            try:
+                await self._scheduler.clear_and_neutralize()
+            except Exception:
+                pass
+        self._estop_latched = False
+        self._running_bot = False
+        self._comms.handle_line("/resume")
+        if self._safety is not None:
+            self._safety.clear_estop()
+            try:
+                await self._safety.set_paused(False)
                 await self._safety.reset()
-            await self._safety.set_overlay(
-                {
-                    "status": "E-STOP" if estop else "STOPPED",
-                    "tactic": "controller centered",
-                    "callout": "-",
-                    "latency": "-",
-                }
-            )
+                await self._safety.set_overlay(
+                    {
+                        "status": "STOPPED",
+                        "tactic": "E-STOP reset; ready",
+                        "callout": "-",
+                        "latency": "-",
+                    }
+                )
+            except Exception:
+                pass
         return self.get_status()
 
     async def set_paused(self, paused: bool) -> dict[str, Any]:
+        if not paused and self.estop_active:
+            raise EmergencyStopActiveError(
+                "Emergency stop is latched. Reset E-STOP explicitly before resuming."
+            )
         self._comms.handle_line("/pause" if paused else "/resume")
         if self._safety is not None:
-            await self._safety.set_paused(paused)
-            if paused and self._scheduler is not None:
-                await self._scheduler.clear_and_neutralize()
+            try:
+                await self._safety.set_paused(paused)
+                if paused and self._scheduler is not None:
+                    await self._scheduler.clear_and_neutralize()
+            except Exception:
+                pass
         return self.get_status()
 
     def select_bot(self, bot_mode: str) -> None:
@@ -182,11 +351,18 @@ class NasServiceManager:
         return self._comms.handle_line(text)
 
     async def manual_tap(self, button: str, duration_ms: int = 110) -> dict[str, Any]:
-        """Send a one-shot button press from the mobile UI (great for Brotato shop!)."""
+        """Send a one-shot button press from the mobile UI. Refuses while E-STOP is latched."""
+        if self.estop_active:
+            raise EmergencyStopActiveError(
+                "Emergency stop is latched. Reset E-STOP explicitly before manual control."
+            )
+
         await self.ensure_browser()
         assert self._scheduler is not None and self._safety is not None
-        if self._safety.estop_active:
-            self._safety.clear_estop()
+        if self.estop_active:
+            raise EmergencyStopActiveError(
+                "Emergency stop is latched. Reset E-STOP explicitly before manual control."
+            )
         was_paused = self._safety.paused
         if was_paused:
             await self._safety.set_paused(False)
@@ -200,7 +376,8 @@ class NasServiceManager:
         await self._scheduler.submit_plan(plan)
         if was_paused:
             await asyncio.sleep(duration_ms / 1000.0 + 0.03)
-            await self._safety.set_paused(True)
+            if not self.estop_active:
+                await self._safety.set_paused(True)
         return {"ok": True, "button": button}
 
     def get_frame_jpeg(self, *, radar: bool = True) -> bytes | None:
@@ -227,11 +404,19 @@ class NasServiceManager:
             }
             params = self._bot.get_params()
 
+        retry_after_s = (
+            round(max(0.0, self._next_retry_ts - self._clock()), 2)
+            if (not self.browser_connected and self._next_retry_ts > 0)
+            else 0.0
+        )
         return {
             "browser_connected": self.browser_connected,
+            "browser_reconnect_count": self._browser_reconnect_count,
+            "browser_retry_after_s": retry_after_s,
             "bot_running": self.bot_running,
             "paused": self._comms.paused,
-            "estop": self._safety.estop_active if self._safety else False,
+            "estop": self.estop_active,
+            "control_state": self.control_state,
             "bot_mode": self._bot_mode,
             "cycle_count": self._cycle_count,
             "actual_hz": round(self._actual_hz, 1),
@@ -243,20 +428,30 @@ class NasServiceManager:
         }
 
     async def _bot_loop(self, *, loop_hz: float) -> None:
-        assert self._capturer is not None
-        assert self._scheduler is not None
-        assert self._safety is not None
-
         interval_s = 1.0 / loop_hz
         prev_frame = None
         last_tick = time.monotonic()
 
-        while self._running_bot and self.browser_connected:
+        while self._running_bot:
             t0 = time.monotonic()
             try:
-                if self._comms.paused or self._safety.estop_active:
+                if self.estop_active or self._comms.paused:
                     await asyncio.sleep(0.1)
                     continue
+
+                if not self.browser_connected:
+                    if not self._last_error:
+                        self._last_error = "Browser disconnected; waiting to reconnect."
+                    try:
+                        await self.ensure_browser(respect_backoff=True)
+                    except Exception:
+                        pass
+                    await asyncio.sleep(0.25)
+                    continue
+
+                assert self._capturer is not None
+                assert self._scheduler is not None
+                assert self._safety is not None
 
                 frame = await self._capturer.capture(coop_layout="shared")
                 self._last_raw_jpeg = frame.full_jpeg
@@ -271,6 +466,8 @@ class NasServiceManager:
                 prev_frame = frame
 
                 plan = await self._bot.decide(obs)
+                if self.estop_active or self._comms.paused:
+                    continue
                 await self._scheduler.submit_plan(plan)
 
                 self._cycle_count += 1
@@ -305,8 +502,5 @@ class NasServiceManager:
     async def shutdown(self) -> None:
         """Gracefully stop bot, neutralize gamepad, and close browser."""
         await self.stop_bot(estop=True)
-        if self._scheduler is not None:
-            await self._scheduler.stop()
-        if self._session is not None:
-            await self._session.close()
-            self._session = None
+        async with self._lock:
+            await self._cleanup_browser_locked()

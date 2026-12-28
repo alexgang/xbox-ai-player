@@ -80,60 +80,93 @@ class BrowserStreamSession:
             raise RuntimeError("BrowserStreamSession has not been started yet.")
         return self._context
 
+    @property
+    def is_connected(self) -> bool:
+        """Safely report whether the underlying page/context is alive and open."""
+        if self._page is None or self._context is None:
+            return False
+        try:
+            return not self._page.is_closed()
+        except Exception:
+            return False
+
     async def start(self, *, url: str | None = None) -> Page:
         """Launch persistent browser, inject virtual Xbox controller, and navigate."""
         self.config.profile_dir.mkdir(parents=True, exist_ok=True)
-        self._playwright = await async_playwright().start()
+        pw: Playwright | None = None
+        ctx: BrowserContext | None = None
+        page: Page | None = None
 
-        launch_kwargs: dict[str, Any] = {
-            "user_data_dir": str(self.config.profile_dir),
-            "headless": self.config.headless,
-            "viewport": {
-                "width": self.config.viewport_width,
-                "height": self.config.viewport_height,
-            },
-            "args": [
-                "--disable-blink-features=AutomationControlled",
-                "--autoplay-policy=no-user-gesture-required",
-                "--disable-background-timer-throttling",
-                "--disable-renderer-backgrounding",
-                "--disable-dev-shm-usage",
-            ],
-        }
-        if self.config.browser_channel in ("msedge", "chrome"):
-            launch_kwargs["channel"] = self.config.browser_channel
-        if self.config.proxy_url:
-            launch_kwargs["proxy"] = {"server": self.config.proxy_url}
+        try:
+            pw = await async_playwright().start()
 
-        self._context = await self._playwright.chromium.launch_persistent_context(
-            **launch_kwargs
-        )
+            launch_kwargs: dict[str, Any] = {
+                "user_data_dir": str(self.config.profile_dir),
+                "headless": self.config.headless,
+                "viewport": {
+                    "width": self.config.viewport_width,
+                    "height": self.config.viewport_height,
+                },
+                "args": [
+                    "--disable-blink-features=AutomationControlled",
+                    "--autoplay-policy=no-user-gesture-required",
+                    "--disable-background-timer-throttling",
+                    "--disable-renderer-backgrounding",
+                    "--disable-dev-shm-usage",
+                ],
+            }
+            if self.config.browser_channel in ("msedge", "chrome"):
+                launch_kwargs["channel"] = self.config.browser_channel
+            if self.config.proxy_url:
+                launch_kwargs["proxy"] = {"server": self.config.proxy_url}
 
-        init_script = build_init_script(
-            slot=self.config.gamepad_slot,
-            preserve_physical=self.config.preserve_physical_gamepads,
-            show_hud=self.config.show_overlay_hud,
-        )
-        await self._context.add_init_script(init_script)
+            ctx = await pw.chromium.launch_persistent_context(**launch_kwargs)
 
-        self._page = (
-            self._context.pages[0]
-            if self._context.pages
-            else await self._context.new_page()
-        )
-        target = url or self.config.remote_play_url
-        await self._page.goto(target, wait_until="domcontentloaded")
-        return self._page
+            init_script = build_init_script(
+                slot=self.config.gamepad_slot,
+                preserve_physical=self.config.preserve_physical_gamepads,
+                show_hud=self.config.show_overlay_hud,
+                watchdog_timeout_ms=self.config.browser_watchdog_timeout_ms,
+            )
+            await ctx.add_init_script(init_script)
+
+            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+            target = url or self.config.remote_play_url
+            await page.goto(target, wait_until="domcontentloaded")
+        except Exception:
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
+            if pw is not None:
+                try:
+                    await pw.stop()
+                except Exception:
+                    pass
+            self._playwright = None
+            self._context = None
+            self._page = None
+            raise
+
+        self._playwright = pw
+        self._context = ctx
+        self._page = page
+        return page
 
     async def close(self) -> None:
         """Close browser context cleanly while preserving cached login profile."""
-        if self._context is not None:
-            await self._context.close()
-            self._context = None
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+        ctx = self._context
+        pw = self._playwright
         self._page = None
+        self._context = None
+        self._playwright = None
+        try:
+            if ctx is not None:
+                await ctx.close()
+        finally:
+            if pw is not None:
+                await pw.stop()
 
 
 class BrowserFrameCapturer:

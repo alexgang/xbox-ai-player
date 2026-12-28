@@ -9,6 +9,8 @@
       slot: 0,
       preservePhysical: true,
       showHud: true,
+      watchdogTimeoutMs: 800,
+      watchdogCheckIntervalMs: 50,
     },
     window.__AI_GAMEPAD_CONFIG__ || {}
   );
@@ -27,6 +29,47 @@
     buttons: createEmptyButtons(),
     timestamp: performance.now(),
   };
+
+  // Independent control heartbeat (NEVER refreshed by navigator.getGamepads polling)
+  let lastControlHeartbeatMs = performance.now();
+  let watchdogTripped = false;
+  let watchdogTripCount = 0;
+
+  function isStateNeutral() {
+    for (let i = 0; i < state.axes.length; i++) {
+      if (Math.abs(state.axes[i]) > 1e-4) return false;
+    }
+    for (let i = 0; i < state.buttons.length; i++) {
+      const b = state.buttons[i];
+      if (b && (b.pressed || b.touched || b.value > 1e-4)) return false;
+    }
+    return true;
+  }
+
+  function checkWatchdog(now = performance.now()) {
+    const timeoutMs = Number(cfg.watchdogTimeoutMs) || 0;
+    if (timeoutMs <= 0 || isStateNeutral()) {
+      return false;
+    }
+    if (now - lastControlHeartbeatMs >= timeoutMs) {
+      state.axes = [0.0, 0.0, 0.0, 0.0];
+      state.buttons = createEmptyButtons();
+      state.timestamp = now;
+      watchdogTripped = true;
+      watchdogTripCount += 1;
+      hudMeta = Object.assign({}, hudMeta, {
+        status: "JS-WATCHDOG",
+        tactic: "auto-centered (no heartbeat)",
+      });
+      renderHud();
+      return true;
+    }
+    return false;
+  }
+
+  setInterval(() => {
+    checkWatchdog();
+  }, Math.max(20, Number(cfg.watchdogCheckIntervalMs) || 50));
 
   // W3C Standard Gamepad compatible object
   const virtualGamepad = {
@@ -73,6 +116,8 @@
     }
 
     if (state.connected) {
+      // Enforce independent JS watchdog before returning pad state; never refresh control heartbeat here
+      checkWatchdog();
       // Keep timestamp fresh so Xbox Remote Play WebRTC loop never treats pad as stale
       state.timestamp = performance.now();
       out[cfg.slot] = virtualGamepad;
@@ -193,14 +238,26 @@
           value: Math.max(0, Math.min(1, Number(b && b.value) || 0)),
         }));
       }
-      state.timestamp = performance.now();
+      const now = performance.now();
+      state.timestamp = now;
+      lastControlHeartbeatMs = now;
+      watchdogTripped = false;
       renderHud();
     },
     reset() {
       state.axes = [0.0, 0.0, 0.0, 0.0];
       state.buttons = createEmptyButtons();
-      state.timestamp = performance.now();
+      const now = performance.now();
+      state.timestamp = now;
+      lastControlHeartbeatMs = now;
+      watchdogTripped = false;
       renderHud();
+    },
+    heartbeat() {
+      lastControlHeartbeatMs = performance.now();
+    },
+    setWatchdogTimeout(ms) {
+      cfg.watchdogTimeoutMs = Math.max(0, Number(ms) || 0);
     },
     connect() {
       state.connected = true;
@@ -227,6 +284,11 @@
         axes: state.axes.slice(),
         buttons: state.buttons.map((b) => Object.assign({}, b)),
         timestamp: state.timestamp,
+        lastControlHeartbeatMs,
+        watchdogTimeoutMs: cfg.watchdogTimeoutMs,
+        watchdogTripped,
+        watchdogTripCount,
+        isNeutral: isStateNeutral(),
       };
     },
   };

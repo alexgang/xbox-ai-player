@@ -10,7 +10,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
-from xbox_ai_player.web.manager import NasServiceManager
+from xbox_ai_player.web.manager import EmergencyStopActiveError, NasServiceManager
 
 _INDEX_HTML_PATH = Path(__file__).with_name("index.html")
 
@@ -63,15 +63,29 @@ def create_app(
 
     @app.post("/api/browser/open")
     async def open_browser() -> dict[str, Any]:
-        await manager.ensure_browser()
-        return manager.get_status()
+        try:
+            await manager.ensure_browser()
+            return manager.get_status()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"{type(exc).__name__}: {exc}") from exc
+
+    @app.post("/api/browser/reconnect")
+    async def reconnect_browser() -> dict[str, Any]:
+        try:
+            return await manager.reconnect_browser()
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"{type(exc).__name__}: {exc}") from exc
 
     @app.post("/api/start")
     async def start_bot(req: StartRequest) -> dict[str, Any]:
         try:
             return await manager.start_bot(bot_mode=req.bot_mode, loop_hz=req.loop_hz)
+        except EmergencyStopActiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"{type(exc).__name__}: {exc}") from exc
 
     @app.post("/api/stop")
     async def stop_bot() -> dict[str, Any]:
@@ -81,13 +95,20 @@ def create_app(
     async def estop() -> dict[str, Any]:
         return await manager.stop_bot(estop=True)
 
+    @app.post("/api/estop/reset")
+    async def reset_estop() -> dict[str, Any]:
+        return await manager.reset_estop()
+
     @app.post("/api/pause")
     async def pause_bot() -> dict[str, Any]:
         return await manager.set_paused(True)
 
     @app.post("/api/resume")
     async def resume_bot() -> dict[str, Any]:
-        return await manager.set_paused(False)
+        try:
+            return await manager.set_paused(False)
+        except EmergencyStopActiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/callout")
     async def send_callout(req: CalloutRequest) -> dict[str, Any]:
@@ -108,7 +129,12 @@ def create_app(
 
     @app.post("/api/manual/tap")
     async def manual_tap(req: ManualTapRequest) -> dict[str, Any]:
-        return await manager.manual_tap(req.button, duration_ms=req.duration_ms)
+        try:
+            return await manager.manual_tap(req.button, duration_ms=req.duration_ms)
+        except EmergencyStopActiveError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"{type(exc).__name__}: {exc}") from exc
 
     @app.get("/api/frame.jpg")
     async def get_frame(radar: bool = Query(default=True)) -> Response:
