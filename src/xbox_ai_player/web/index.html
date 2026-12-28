@@ -89,7 +89,8 @@
     </div>
     <div class="row" style="margin-top:8px;">
       <button id="resetEstopBtn" class="slate" onclick="api('/api/estop/reset')" disabled>🔓 解除急停 (Reset E-STOP)</button>
-      <button class="slate" onclick="api('/api/browser/open')">🔌 连接/重连浏览器</button>
+      <button class="slate" onclick="api('/api/browser/open')">🔌 打开浏览器</button>
+      <button class="slate" onclick="api('/api/browser/reconnect')">🔄 强制重连浏览器</button>
     </div>
     <div class="row" style="margin-top:8px;">
       <button class="slate" onclick="openVnc()">🖥️ 打开 noVNC 登录微软账号 / 选主机</button>
@@ -342,6 +343,7 @@
 
         const statusNotes = [];
         if (lastActionError) statusNotes.push(lastActionError);
+        if (s.neutralization_confirmed === false) statusNotes.push("⚠️ 手柄回中未确认，急停保持锁存");
         if (s.last_error) statusNotes.push(`系统错误: ${s.last_error}`);
         if (!s.browser_connected && s.browser_retry_after_s > 0) {
           statusNotes.push(`重连退避: ${s.browser_retry_after_s}s`);

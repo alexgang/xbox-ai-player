@@ -10,7 +10,11 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 
-from xbox_ai_player.web.manager import EmergencyStopActiveError, NasServiceManager
+from xbox_ai_player.web.manager import (
+    EmergencyStopActiveError,
+    NasServiceManager,
+    NeutralizationError,
+)
 
 _INDEX_HTML_PATH = Path(__file__).with_name("index.html")
 
@@ -97,7 +101,10 @@ def create_app(
 
     @app.post("/api/estop/reset")
     async def reset_estop() -> dict[str, Any]:
-        return await manager.reset_estop()
+        try:
+            return await manager.reset_estop()
+        except NeutralizationError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
 
     @app.post("/api/pause")
     async def pause_bot() -> dict[str, Any]:

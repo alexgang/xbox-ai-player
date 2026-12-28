@@ -51,6 +51,10 @@ class LocalBotPolicy(BaseAgent):
         """Return current tunable parameters for the Web Console."""
         return {}
 
+    def on_session_reset(self) -> None:
+        """Reset transient visual/session caches after browser disconnect or reconnect."""
+        return None
+
 
 def load_custom_bot_from_file(script_path: Path, **kwargs: Any) -> LocalBotPolicy:
     """Dynamically load a Gemini-generated LocalBotPolicy plugin from a .py file.

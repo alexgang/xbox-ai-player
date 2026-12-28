@@ -104,11 +104,11 @@ python scripts/run_local_windows.py --browser chromium
    - 实时查看雷达叠加画面与状态遥测（`phase` / `process_ms` / `threat_count` / `menu_screen` / `cards_summary`）；
    - 切换 Solo 与 2P/3P/4P 合作槽位、颜色与自动开局开关；
    - 在线调整权重参数、手动点按 `A/B/X/Y` 或方向键、一键暂停 / 恢复 / 急停（E-STOP）。
-3. **默认安全保护与 Phase 1 可靠性增强**：
+3. **默认安全保护与 Phase 1 / 1.1 可靠性增强**：
    - 不传 `--auto-run` 时，服务启动后默认处于 `paused=True` 状态，方便先确认串流画面与手柄连接正常，再在控制台点击「▶ 启动 Bot」或「继续」。
-   - **锁存急停（Latched E-STOP）**：状态机明确区分 `STOPPED` / `PAUSED` / `E-STOP` / `RUNNING`。触发 `POST /api/estop` 后，普通 `manual_tap`、`/api/resume`、`/api/start` 均返回 `409 Conflict` 且绝不会自动解除急停，必须显式调用 `POST /api/estop/reset`（控制台「🔓 解除急停 (Reset E-STOP)」按钮）后才恢复控制，并确保急停前遗留动作不会重放。
-   - **浏览器异常恢复**：浏览器启动失败或页面意外关闭时，`browser_connected` 安全返回 `False`、释放底层资源并记录 `last_error`；支持通过 `POST /api/browser/open` 或 `POST /api/browser/reconnect` 无重启重连（自动重连带指数退避）。
-   - **双重 Watchdog**：保留 Python `SafetyGuard`（`watchdog_timeout_s=1.6`），同时在浏览器注入端 `inject_gamepad.js` 新增独立 JS Watchdog（`browser_watchdog_timeout_ms=800`，`navigator.getGamepads()` 轮询不刷新控制心跳），超时自动释放全部按键并回中摇杆。
+   - **锁存急停（Latched E-STOP）与 Fail-Closed 解锁**：状态机明确区分 `STOPPED` / `PAUSED` / `E-STOP` / `RUNNING`。触发 `POST /api/estop` 后，普通 `manual_tap`、`/api/resume`、`/api/start` 均返回 `409 Conflict` 且绝不会自动解除急停；引入 **Control Generation（控制代次）** 使跨 STOP/E-STOP/Reset/重连边界的旧请求与过期决策全部失效；调用 `POST /api/estop/reset` 时若手柄回中失败，保持急停锁存并返回 `HTTP 503`（`neutralization_confirmed=false`）。
+   - **浏览器异常恢复与取消安全清理**：浏览器启动失败、任务取消（`asyncio.CancelledError`）或页面意外关闭时，`browser_connected` 安全返回 `False`、释放底层资源并记录 `last_error` 与 `error_count`；控制台区分「🔌 打开浏览器」（`POST /api/browser/open`）与「🔄 强制重连浏览器」（`POST /api/browser/reconnect`，先回中并清空旧帧/追踪/OCR 缓存），自动重连采用带上限的增量防溢出指数退避。
+   - **双重 Watchdog + 决策过期保护**：保留 Python `SafetyGuard`（`watchdog_timeout_s=1.6`），调度器支持 `decision_timeout_s` 避免过期 AI 决策继续保活，同时在浏览器注入端 `inject_gamepad.js` 维护独立 JS Watchdog（`browser_watchdog_timeout_ms=800`，`navigator.getGamepads()` 轮询不刷新控制心跳），超时自动释放全部按键并回中摇杆。
 
 ---
 

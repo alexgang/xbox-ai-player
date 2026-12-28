@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
+import logging
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +15,8 @@ from playwright.async_api import BrowserContext, Page, Playwright, async_playwri
 
 from xbox_ai_player.config import AppConfig, CoopLayout
 from xbox_ai_player.controller.web_gamepad import build_init_script
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -90,6 +94,22 @@ class BrowserStreamSession:
         except Exception:
             return False
 
+    @staticmethod
+    async def _close_handles(ctx: BrowserContext | None, pw: Playwright | None) -> None:
+        """Best-effort cleanup for Playwright context and driver handles."""
+        try:
+            if ctx is not None:
+                try:
+                    await ctx.close()
+                except Exception as exc:
+                    logger.warning("Browser context close failed: %s: %s", type(exc).__name__, exc)
+        finally:
+            if pw is not None:
+                try:
+                    await pw.stop()
+                except Exception as exc:
+                    logger.warning("Playwright stop failed: %s: %s", type(exc).__name__, exc)
+
     async def start(self, *, url: str | None = None) -> Page:
         """Launch persistent browser, inject virtual Xbox controller, and navigate."""
         self.config.profile_dir.mkdir(parents=True, exist_ok=True)
@@ -133,20 +153,12 @@ class BrowserStreamSession:
             page = ctx.pages[0] if ctx.pages else await ctx.new_page()
             target = url or self.config.remote_play_url
             await page.goto(target, wait_until="domcontentloaded")
-        except Exception:
-            if ctx is not None:
-                try:
-                    await ctx.close()
-                except Exception:
-                    pass
-            if pw is not None:
-                try:
-                    await pw.stop()
-                except Exception:
-                    pass
+        except BaseException:
+            # Handles both normal exceptions and asyncio.CancelledError without leaking handles
             self._playwright = None
             self._context = None
             self._page = None
+            await self._close_handles(ctx, pw)
             raise
 
         self._playwright = pw
@@ -161,12 +173,7 @@ class BrowserStreamSession:
         self._page = None
         self._context = None
         self._playwright = None
-        try:
-            if ctx is not None:
-                await ctx.close()
-        finally:
-            if pw is not None:
-                await pw.stop()
+        await self._close_handles(ctx, pw)
 
 
 class BrowserFrameCapturer:

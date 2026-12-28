@@ -23,20 +23,28 @@ class PreemptiveActionScheduler:
         controller: SafetyGuard,
         *,
         tick_hz: float = 60.0,
+        decision_timeout_s: float | None = None,
         clock: callable = time.monotonic,
     ) -> None:
         self._controller = controller
         self._tick_interval = 1.0 / max(1.0, tick_hz)
+        self._decision_timeout_s = decision_timeout_s
         self._clock = clock
 
         self._queue: deque[ActionStep] = deque()
         self._active_step: ActionStep | None = None
         self._active_step_end_ts: float = 0.0
+        self._active_plan_deadline_ts: float | None = None
+        self._expired_plan_count: int = 0
         self._current_tactic: str = "idle"
         self._recent_notes: deque[str] = deque(maxlen=8)
         self._running = False
         self._task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+
+    @property
+    def expired_plan_count(self) -> int:
+        return self._expired_plan_count
 
     @property
     def current_tactic(self) -> str:
@@ -50,8 +58,8 @@ class PreemptiveActionScheduler:
     def queue_length(self) -> int:
         return len(self._queue) + (1 if self._active_step is not None else 0)
 
-    async def submit_plan(self, plan: ActionPlan) -> None:
-        """Submit a newly generated ActionPlan from Gemini.
+    async def submit_plan(self, plan: ActionPlan, *, max_age_s: float | None = None) -> None:
+        """Submit a newly generated ActionPlan from Gemini or a local bot.
 
         Urgent plans immediately preempt the active step. Non-urgent plans replace
         queued future steps while letting a nearly-finished active step complete cleanly.
@@ -61,6 +69,7 @@ class PreemptiveActionScheduler:
                 self._queue.clear()
                 self._active_step = None
                 self._active_step_end_ts = 0.0
+                self._active_plan_deadline_ts = None
                 return
             self._current_tactic = plan.tactic or self._current_tactic
             if plan.urgent or self._active_step is None:
@@ -70,6 +79,11 @@ class PreemptiveActionScheduler:
             else:
                 # Replace stale queued tail with fresher decisions
                 self._queue.clear()
+
+            ttl = max_age_s if max_age_s is not None else self._decision_timeout_s
+            self._active_plan_deadline_ts = (
+                self._clock() + ttl if (ttl is not None and ttl > 0) else None
+            )
 
             for step in plan.actions:
                 self._queue.append(step)
@@ -83,6 +97,7 @@ class PreemptiveActionScheduler:
             self._queue.clear()
             self._active_step = None
             self._active_step_end_ts = 0.0
+            self._active_plan_deadline_ts = None
             await self._controller.reset()
 
     async def start(self) -> None:
@@ -114,6 +129,20 @@ class PreemptiveActionScheduler:
             self._queue.clear()
             self._active_step = None
             self._active_step_end_ts = 0.0
+            self._active_plan_deadline_ts = None
+            if not self._controller.last_applied_state.is_neutral():
+                await self._controller.reset()
+            return
+
+        if (
+            self._active_plan_deadline_ts is not None
+            and now >= self._active_plan_deadline_ts
+        ):
+            self._queue.clear()
+            self._active_step = None
+            self._active_step_end_ts = 0.0
+            self._active_plan_deadline_ts = None
+            self._expired_plan_count += 1
             if not self._controller.last_applied_state.is_neutral():
                 await self._controller.reset()
             return

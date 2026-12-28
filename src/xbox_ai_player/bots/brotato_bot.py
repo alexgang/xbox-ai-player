@@ -2157,6 +2157,18 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
         self._shop_focus_stuck_count = 0
         self._shop_no_focus_ticks = 0
 
+    def on_session_reset(self) -> None:
+        """Clear transient tracking/OCR/frame state on browser reconnect while keeping build strategy."""
+        self._reset_combat_state()
+        self._stuck_anchor_pos = (0.50, 0.50)
+        self._bad_lock_zones.clear()
+        self._shop_focus_stuck_count = 0
+        self._shop_no_focus_ticks = 0
+        self._shop_last_focus = None
+        self._debug_snapshot = None
+        self._debug_force_dirty = True
+        self._ocr.reset_cache()
+
     def _get_static_grids(
         self, h: int, w: int, top_px: int, bottom_px: int, hud_mode: str = "solo"
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
