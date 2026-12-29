@@ -8,7 +8,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 
-from xbox_ai_player.controller.safety import SafetyGuard
+from xbox_ai_player.controller.safety import DispatchOutcome, SafetyGuard
 from xbox_ai_player.controller.types import ActionPlan, ActionStep, GamepadState
 from xbox_ai_player.metrics import (
     PerformanceMonitor,
@@ -92,6 +92,8 @@ class PreemptiveActionScheduler:
         self._fault_count: int = 0
         self._last_fault: str | None = None
         self._exit_count: int = 0
+        self._last_dispatch_outcome: str | None = None
+        self._last_dispatch_reason: str | None = None
 
     @property
     def expired_plan_count(self) -> int:
@@ -153,6 +155,15 @@ class PreemptiveActionScheduler:
     @property
     def exit_count(self) -> int:
         return self._exit_count
+
+    @property
+    def last_dispatch_outcome(self) -> str | None:
+        """Explicit outcome of the latest dispatch attempt (applied/skipped/neutralized)."""
+        return self._last_dispatch_outcome
+
+    @property
+    def last_dispatch_reason(self) -> str | None:
+        return self._last_dispatch_reason
 
     def _clear_plan_state_locked(self) -> None:
         self._active_step = None
@@ -387,7 +398,7 @@ class PreemptiveActionScheduler:
                 if fired:
                     self._consecutive_neutralize_failures = 0
                     if self._monitor is not None:
-                        self._monitor.increment_counter("watchdog_trigger_count")
+                        self._monitor.increment_counter("watchdog_python_trigger_count")
 
     async def _dispatch_state(
         self,
@@ -402,145 +413,122 @@ class PreemptiveActionScheduler:
         dispatch time (stale actions are suppressed before touching the controller)
         or when the controller write failed (state marked UNKNOWN, queue cleared).
         """
+        def _record_dropped(drop_reason: str, now_ts: float | None = None) -> None:
+            if pipeline is None or self._monitor is None:
+                return
+            at = t4 if now_ts is None else now_ts
+            observation_age = round(max(0.0, (at - pipeline.t0_ts) * 1000.0), 3)
+            self._monitor.record_timeline(
+                PipelineTimelineRecord(
+                    frame_id=pipeline.frame_id,
+                    decision_id=pipeline.decision_id,
+                    control_generation=pipeline.control_generation,
+                    session_generation=pipeline.session_generation,
+                    capture_ms=pipeline.capture_ms,
+                    vision_ms=pipeline.vision_ms,
+                    decision_ms=pipeline.decision_ms,
+                    scheduler_wait_ms=round(max(0.0, (t4 - pipeline.t3_ts) * 1000.0), 3),
+                    controller_dispatch_ms=0.0,
+                    observation_age_ms=observation_age,
+                    action_applied=False,
+                    t0_ts=pipeline.t0_ts,
+                    t1_ts=pipeline.t1_ts,
+                    t2_ts=pipeline.t2_ts,
+                    t3_ts=pipeline.t3_ts,
+                    t4_ts=t4,
+                    t5_ts=None,
+                    drop_reason=drop_reason,
+                    ocr_ms=round(float(getattr(pipeline, "ocr_ms", 0.0) or 0.0), 3),
+                    browser_apply_ms=0.0,
+                    frame_age_ms=observation_age,
+                )
+            )
+
         t4 = self._clock()
         if deadline is not None and t4 >= deadline:
             self._record_expiration(deadline=deadline, now=t4, unfinished=True)
-            if pipeline is not None and self._monitor is not None:
-                observation_age = round(max(0.0, (t4 - pipeline.t0_ts) * 1000.0), 3)
-                self._monitor.record_timeline(
-                    PipelineTimelineRecord(
-                        frame_id=pipeline.frame_id,
-                        decision_id=pipeline.decision_id,
-                        control_generation=pipeline.control_generation,
-                        session_generation=pipeline.session_generation,
-                        capture_ms=pipeline.capture_ms,
-                        vision_ms=pipeline.vision_ms,
-                        decision_ms=pipeline.decision_ms,
-                        scheduler_wait_ms=round(max(0.0, (t4 - pipeline.t3_ts) * 1000.0), 3),
-                        controller_dispatch_ms=0.0,
-                        observation_age_ms=observation_age,
-                        action_applied=False,
-                        t0_ts=pipeline.t0_ts,
-                        t1_ts=pipeline.t1_ts,
-                        t2_ts=pipeline.t2_ts,
-                        t3_ts=pipeline.t3_ts,
-                        t4_ts=t4,
-                        t5_ts=None,
-                        drop_reason="deadline_passed_before_dispatch",
-                        ocr_ms=round(float(getattr(pipeline, "ocr_ms", 0.0) or 0.0), 3),
-                        browser_apply_ms=0.0,
-                        frame_age_ms=observation_age,
-                    )
-                )
+            self._last_dispatch_outcome = DispatchOutcome.SKIPPED.value
+            self._last_dispatch_reason = "deadline_passed_before_dispatch"
+            _record_dropped("deadline_passed_before_dispatch")
             return False
 
         try:
-            await self._controller.set_state(state)
+            outcome = await self._controller.set_state(
+                state,
+                deadline_ts=deadline,
+                deadline_clock=self._clock,
+            )
         except Exception as exc:
+            self._last_dispatch_outcome = DispatchOutcome.SKIPPED.value
+            self._last_dispatch_reason = "write_failed"
             self._consecutive_dispatch_failures += 1
             self._dispatch_failure_count += 1
             self._dispatch_drop_count += 1
             self._record_fault("dispatch", exc)
             self._clear_plan_state_locked()
-            if pipeline is not None and self._monitor is not None:
-                observation_age = round(max(0.0, (self._clock() - pipeline.t0_ts) * 1000.0), 3)
-                self._monitor.record_timeline(
-                    PipelineTimelineRecord(
-                        frame_id=pipeline.frame_id,
-                        decision_id=pipeline.decision_id,
-                        control_generation=pipeline.control_generation,
-                        session_generation=pipeline.session_generation,
-                        capture_ms=pipeline.capture_ms,
-                        vision_ms=pipeline.vision_ms,
-                        decision_ms=pipeline.decision_ms,
-                        scheduler_wait_ms=round(max(0.0, (t4 - pipeline.t3_ts) * 1000.0), 3),
-                        controller_dispatch_ms=0.0,
-                        observation_age_ms=observation_age,
-                        action_applied=False,
-                        t0_ts=pipeline.t0_ts,
-                        t1_ts=pipeline.t1_ts,
-                        t2_ts=pipeline.t2_ts,
-                        t3_ts=pipeline.t3_ts,
-                        t4_ts=t4,
-                        t5_ts=None,
-                        drop_reason=f"dispatch_failed:{type(exc).__name__}",
-                        ocr_ms=round(float(getattr(pipeline, "ocr_ms", 0.0) or 0.0), 3),
-                        browser_apply_ms=0.0,
-                        frame_age_ms=observation_age,
-                    )
-                )
+            _record_dropped(f"dispatch_failed:{type(exc).__name__}", self._clock())
             return False
 
-        if getattr(self._controller, "last_write_neutralized", False):
-            # E-STOP/pause latched while the write was in flight and SafetyGuard
-            # already re-neutralized: never count this stale action as applied.
+        applied = outcome is None or outcome in (DispatchOutcome.APPLIED, "applied")
+        if not applied:
+            # SafetyGuard explicitly rejected the write (skipped / neutralized).
+            # Re-check whether the deadline expired while waiting for the I/O lock
+            # or during backend confirmation; never count these as applied.
+            reason = str(getattr(self._controller, "last_write_reason", "") or "not_applied")
+            now_after = self._clock()
+            if reason.startswith("deadline_passed"):
+                self._record_expiration(deadline=deadline, now=now_after, unfinished=True)
+                drop_reason = reason
+            else:
+                drop_reason = "gated_during_dispatch"
+            outcome_value = getattr(outcome, "value", outcome)
+            self._last_dispatch_outcome = str(outcome_value)
+            self._last_dispatch_reason = reason
             self._consecutive_dispatch_failures = 0
             self._dispatch_drop_count += 1
             self._clear_plan_state_locked()
-            if pipeline is not None and self._monitor is not None:
-                observation_age = round(
-                    max(0.0, (self._clock() - pipeline.t0_ts) * 1000.0), 3
-                )
-                self._monitor.record_timeline(
-                    PipelineTimelineRecord(
-                        frame_id=pipeline.frame_id,
-                        decision_id=pipeline.decision_id,
-                        control_generation=pipeline.control_generation,
-                        session_generation=pipeline.session_generation,
-                        capture_ms=pipeline.capture_ms,
-                        vision_ms=pipeline.vision_ms,
-                        decision_ms=pipeline.decision_ms,
-                        scheduler_wait_ms=round(max(0.0, (t4 - pipeline.t3_ts) * 1000.0), 3),
-                        controller_dispatch_ms=0.0,
-                        observation_age_ms=observation_age,
-                        action_applied=False,
-                        t0_ts=pipeline.t0_ts,
-                        t1_ts=pipeline.t1_ts,
-                        t2_ts=pipeline.t2_ts,
-                        t3_ts=pipeline.t3_ts,
-                        t4_ts=t4,
-                        t5_ts=None,
-                        drop_reason="gated_during_dispatch",
-                        ocr_ms=round(float(getattr(pipeline, "ocr_ms", 0.0) or 0.0), 3),
-                        browser_apply_ms=0.0,
-                        frame_age_ms=observation_age,
-                    )
-                )
+            _record_dropped(drop_reason, now_after if reason.startswith("deadline_passed") else None)
             return False
 
+        self._last_dispatch_outcome = DispatchOutcome.APPLIED.value
+        self._last_dispatch_reason = "applied"
         self._consecutive_dispatch_failures = 0
         t5 = self._clock()
         dispatch_ms = max(0.0, (t5 - t4) * 1000.0)
         browser_apply_ms = float(getattr(self._controller, "last_io_latency_ms", dispatch_ms))
         if self._monitor is not None:
-            self._monitor.record_sample("controller_dispatch_latency_ms", dispatch_ms)
-            self._monitor.record_sample("browser_apply_latency_ms", browser_apply_ms)
+            record: PipelineTimelineRecord | None = None
             if pipeline is not None:
                 observation_age = round(max(0.0, (t5 - pipeline.t0_ts) * 1000.0), 3)
-                self._monitor.record_timeline(
-                    PipelineTimelineRecord(
-                        frame_id=pipeline.frame_id,
-                        decision_id=pipeline.decision_id,
-                        control_generation=pipeline.control_generation,
-                        session_generation=pipeline.session_generation,
-                        capture_ms=pipeline.capture_ms,
-                        vision_ms=pipeline.vision_ms,
-                        decision_ms=pipeline.decision_ms,
-                        scheduler_wait_ms=round(max(0.0, (t4 - pipeline.t3_ts) * 1000.0), 3),
-                        controller_dispatch_ms=round(dispatch_ms, 3),
-                        observation_age_ms=observation_age,
-                        action_applied=True,
-                        t0_ts=pipeline.t0_ts,
-                        t1_ts=pipeline.t1_ts,
-                        t2_ts=pipeline.t2_ts,
-                        t3_ts=pipeline.t3_ts,
-                        t4_ts=t4,
-                        t5_ts=t5,
-                        ocr_ms=round(float(getattr(pipeline, "ocr_ms", 0.0) or 0.0), 3),
-                        browser_apply_ms=round(browser_apply_ms, 3),
-                        frame_age_ms=observation_age,
-                    )
+                record = PipelineTimelineRecord(
+                    frame_id=pipeline.frame_id,
+                    decision_id=pipeline.decision_id,
+                    control_generation=pipeline.control_generation,
+                    session_generation=pipeline.session_generation,
+                    capture_ms=pipeline.capture_ms,
+                    vision_ms=pipeline.vision_ms,
+                    decision_ms=pipeline.decision_ms,
+                    scheduler_wait_ms=round(max(0.0, (t4 - pipeline.t3_ts) * 1000.0), 3),
+                    controller_dispatch_ms=round(dispatch_ms, 3),
+                    observation_age_ms=observation_age,
+                    action_applied=True,
+                    t0_ts=pipeline.t0_ts,
+                    t1_ts=pipeline.t1_ts,
+                    t2_ts=pipeline.t2_ts,
+                    t3_ts=pipeline.t3_ts,
+                    t4_ts=t4,
+                    t5_ts=t5,
+                    ocr_ms=round(float(getattr(pipeline, "ocr_ms", 0.0) or 0.0), 3),
+                    browser_apply_ms=round(browser_apply_ms, 3),
+                    frame_age_ms=observation_age,
                 )
+            # Single sampling entry: each successful write is sampled exactly once,
+            # whether or not it carries a Pipeline Timeline record.
+            self._monitor.record_dispatch_applied(
+                controller_dispatch_ms=dispatch_ms,
+                browser_apply_ms=browser_apply_ms,
+                record=record,
+            )
         return True
 
     async def _run_loop(self) -> None:

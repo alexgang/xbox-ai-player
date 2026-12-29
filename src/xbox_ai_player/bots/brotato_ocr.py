@@ -62,8 +62,9 @@ class BrotatoOcrReader:
         self.inference_calls: int = 0
         self.total_inference_ms: float = 0.0
         self.last_inference_ms: float = 0.0
-        # Phase 2.0B static-frame cache diagnostics: coarse 16x9 cache hit that the
-        # finer 32x18 signature shows is actually a changed frame (false hit).
+        # Phase 2.0B static-frame cache diagnostics: HEURISTIC ESTIMATE of a coarse
+        # 16x9 cache hit whose finer 32x18 signature delta exceeds the threshold
+        # (suspected false hit; used to force a real OCR recompute, not ground truth).
         self.cache_hits: int = 0
         self.cache_false_hits: int = 0
 
@@ -148,7 +149,7 @@ class BrotatoOcrReader:
                 self.cache_hits += 1
                 return self._last_boxes
             # Coarse 16x9 diff matched but the finer signature changed: count the
-            # suspected false cache hit and fall through to a real OCR recompute.
+            # heuristic suspected false cache hit and fall through to a real OCR recompute.
             self.cache_false_hits += 1
 
         # Fast blank/synthetic-frame skip (< 0.2ms): real game UI screens have hundreds of sharp text edges

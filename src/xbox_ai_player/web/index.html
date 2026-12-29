@@ -438,17 +438,20 @@
         const kpis = m.kpis || {};
         const sys = m.system || {};
         const lines = [];
+        const estopLatchMetric = metrics.estop_latch_latency_ms || {};
+        const jsWatchdog = counters.watchdog_js_trigger_count;
         lines.push(
           `帧丢弃率: ${fmtMetric(m.frame_drop_percent, "%")} · 陈旧帧: ${counters.stale_frame_count ?? 0}` +
           ` · Stale Action: ${counters.stale_action_executed ?? 0} · 误过期: ${counters.incorrect_expiration_count ?? 0}` +
           ` · OCR P95: ${fmtMetric(pick("ocr_inference_ms", "p95"), "ms")}` +
-          ` · OCR缓存误命中: ${counters.ocr_cache_false_hit_count ?? 0}`
+          ` · OCR缓存误命中(启发式估算): ${counters.ocr_cache_false_hit_heuristic_count ?? counters.ocr_cache_false_hit_count ?? 0}`
         );
         lines.push(
-          `急停锁存 P95: ${fmtMetric(pick("estop_latch_latency_ms", "p95"), "ms")}` +
+          `急停锁存 P95: ${fmtMetric(estopLatchMetric.p95, "ms")} (n=${estopLatchMetric.count ?? 0})` +
           ` · 回中确认 P95: ${fmtMetric(pick("estop_neutralize_latency_ms", "p95"), "ms")}` +
           ` · 回中失败: ${counters.neutralize_failure_count ?? 0}` +
-          ` · Watchdog: ${counters.watchdog_trigger_count ?? 0}` +
+          ` · Watchdog(Py): ${counters.watchdog_python_trigger_count ?? counters.watchdog_trigger_count ?? 0}` +
+          ` · Watchdog(JS): ${jsWatchdog == null ? "未知" : jsWatchdog}` +
           ` · 调度器退出: ${counters.scheduler_exit_count ?? 0}` +
           ` · 重连次数: ${counters.browser_reconnect_count ?? 0}`
         );

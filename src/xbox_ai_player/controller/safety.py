@@ -5,6 +5,8 @@ from __future__ import annotations
 import abc
 import asyncio
 import time
+from enum import Enum
+from typing import Callable
 
 from xbox_ai_player.controller.types import GamepadState
 
@@ -27,6 +29,22 @@ class ControllerBackend(abc.ABC):
 
 class ControllerCommunicationError(RuntimeError):
     """Raised when a controller write fails or times out; applied state is UNKNOWN."""
+
+
+class DispatchOutcome(str, Enum):
+    """Explicit outcome of a single ``SafetyGuard.set_state`` call.
+
+    - ``APPLIED``: backend write succeeded within deadline and was not gated.
+    - ``SKIPPED``: no backend write was performed (E-STOP/pause gate already
+      neutral, or deadline elapsed while waiting for the I/O lock).
+    - ``NEUTRALIZED``: an action was rejected or expired, and the controller was
+      re-neutralized (gated before write while non-neutral, or a write/gate/deadline
+      race occurred and a follow-up reset confirmed neutral).
+    """
+
+    APPLIED = "applied"
+    SKIPPED = "skipped"
+    NEUTRALIZED = "neutralized"
 
 
 class SafetyGuard(ControllerBackend):
@@ -77,6 +95,8 @@ class SafetyGuard(ControllerBackend):
         self._communication_failures: int = 0
         self._watchdog_trigger_count: int = 0
         self._last_write_neutralized: bool = False
+        self._last_write_outcome: DispatchOutcome = DispatchOutcome.SKIPPED
+        self._last_write_reason: str = "no_write"
 
     @property
     def estop_active(self) -> bool:
@@ -117,6 +137,21 @@ class SafetyGuard(ControllerBackend):
     def last_write_neutralized(self) -> bool:
         """True when the latest set_state was neutralized because E-STOP/pause latched in flight."""
         return self._last_write_neutralized
+
+    @property
+    def last_write_outcome(self) -> DispatchOutcome:
+        """Explicit outcome of the most recent ``set_state`` call."""
+        return self._last_write_outcome
+
+    @property
+    def last_write_reason(self) -> str:
+        """Machine-readable reason associated with ``last_write_outcome``."""
+        return self._last_write_reason
+
+    def _finish_write_outcome(self, outcome: DispatchOutcome, reason: str) -> DispatchOutcome:
+        self._last_write_outcome = outcome
+        self._last_write_reason = reason
+        return outcome
 
     def sanitize(self, state: GamepadState) -> GamepadState:
         """Filter disallowed system buttons and ensure all analog channels are clamped."""
@@ -185,13 +220,39 @@ class SafetyGuard(ControllerBackend):
         assert last_exc is not None
         raise last_exc
 
-    async def set_state(self, state: GamepadState) -> None:
+    async def set_state(
+        self,
+        state: GamepadState,
+        *,
+        deadline_ts: float | None = None,
+        deadline_clock: Callable[[], float] | None = None,
+    ) -> DispatchOutcome:
+        """Apply a state subject to gate and optional decision-deadline checks.
+
+        The deadline is re-checked AFTER acquiring ``_io_lock`` and BEFORE any
+        backend write, and again after the backend confirms a write. A step whose
+        deadline elapsed while waiting for the lock is never written; a backend
+        acknowledgement that arrives after the deadline is neutralized and never
+        recorded as applied.
+        """
         self._last_write_neutralized = False
+        deadline_now = deadline_clock or self._clock
         async with self._io_lock:
             if self._estop_active or self._paused:
+                gate_reason = "estop_latched" if self._estop_active else "paused"
                 if not self.is_confirmed_neutral:
                     await self._reset_locked()
-                return
+                    self._last_write_neutralized = True
+                    return self._finish_write_outcome(
+                        DispatchOutcome.NEUTRALIZED, f"{gate_reason}_neutralized"
+                    )
+                return self._finish_write_outcome(DispatchOutcome.SKIPPED, gate_reason)
+
+            if deadline_ts is not None and deadline_now() >= deadline_ts:
+                # Re-checked under the I/O lock: an expired action must never be written.
+                return self._finish_write_outcome(
+                    DispatchOutcome.SKIPPED, "deadline_passed_after_lock"
+                )
 
             safe_state = self.sanitize(state)
             self._last_command_ts = self._clock()
@@ -202,17 +263,29 @@ class SafetyGuard(ControllerBackend):
             except Exception:
                 # Never claim the state was applied when the write did not succeed;
                 # _call_backend already marked the state UNKNOWN.
+                self._last_write_outcome = DispatchOutcome.SKIPPED
+                self._last_write_reason = "write_failed"
                 raise
 
-            # Late-write guard: if E-STOP / pause was latched while the write was
-            # in flight, immediately neutralize so a stale command cannot persist.
-            if self._estop_active or self._paused:
+            # Late-write guard: if E-STOP / pause was latched or the decision
+            # deadline elapsed while the write was in flight, immediately
+            # neutralize so a stale command cannot persist or count as applied.
+            gate_after = self._estop_active or self._paused
+            deadline_expired = deadline_ts is not None and deadline_now() >= deadline_ts
+            if gate_after or deadline_expired:
                 await self._reset_locked()
                 self._last_write_neutralized = True
-                return
+                if self._estop_active:
+                    reason = "estop_latched_during_write"
+                elif self._paused:
+                    reason = "paused_during_write"
+                else:
+                    reason = "deadline_passed_during_write"
+                return self._finish_write_outcome(DispatchOutcome.NEUTRALIZED, reason)
 
             self._last_applied_state = safe_state
             self._state_known = True
+            return self._finish_write_outcome(DispatchOutcome.APPLIED, "applied")
 
     async def reset(self) -> None:
         async with self._io_lock:

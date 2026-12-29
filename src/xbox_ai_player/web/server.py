@@ -143,7 +143,9 @@ def create_app(
 
     @app.post("/api/estop")
     async def estop() -> dict[str, Any]:
-        return await manager.stop_bot(estop=True)
+        # Measure request-to-latch latency from this handler's clock timestamp.
+        request_started_ts = manager.clock_now()
+        return await manager.stop_bot(estop=True, request_started_ts=request_started_ts)
 
     @app.post("/api/estop/reset")
     async def reset_estop() -> dict[str, Any]:

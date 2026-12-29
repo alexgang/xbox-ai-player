@@ -62,7 +62,7 @@ class LocalBotPolicy(BaseAgent):
 
     @property
     def ocr_cache_false_hits(self) -> int:
-        """Suspect OCR static-frame cache false hits (overridden by OCR-using bots)."""
+        """Heuristic estimate of OCR static-frame cache false hits (overridden by OCR-using bots)."""
         return 0
 
 

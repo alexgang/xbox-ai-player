@@ -139,6 +139,10 @@ class NasServiceManager:
         self._start_intent_version: int = 0
         self._last_estop_latch_latency_s: float = 0.0
         self._last_estop_neutralize_latency_s: float = 0.0
+        self._estop_latch_sample_count: int = 0
+        # JS-side watchdog count is NOT collected by default; None means UNKNOWN,
+        # never a silent 0. Set explicitly when a future collector reads getState().
+        self._js_watchdog_trigger_count: int | None = None
         self._metrics = PerformanceMonitor()
         self._system_sampler = SystemMetricsSampler()
         self._next_frame_id: int = 0
@@ -152,6 +156,14 @@ class NasServiceManager:
         self._last_error = msg
         logger.warning("%s", msg)
         return msg
+
+    def clock_now(self) -> float:
+        """Current monotonic timestamp in this manager's clock domain."""
+        return self._clock()
+
+    def set_js_watchdog_trigger_count(self, count: int | None) -> None:
+        """Record the browser-side JS watchdog count when collected; None means unknown."""
+        self._js_watchdog_trigger_count = None if count is None else max(0, int(count))
 
     @asynccontextmanager
     async def _track_control_task(self):
@@ -501,27 +513,35 @@ class NasServiceManager:
                 )
                 return self.get_status()
 
-    async def stop_bot(self, *, estop: bool = False) -> dict[str, Any]:
+    async def stop_bot(
+        self,
+        *,
+        estop: bool = False,
+        request_started_ts: float | None = None,
+    ) -> dict[str, Any]:
         """Stop the local bot loop, bump control generation, cancel active connects, and neutralize.
 
         For ``estop=True`` the logical E-STOP latch, control generation bump and
         in-flight task cancellation happen synchronously BEFORE any lock
         acquisition or controller I/O, so a stalled backend write can never delay
-        latching. Neutralization afterwards runs with a bounded timeout; if it
+        latching. ``request_started_ts`` (same clock domain as ``clock_now()``)
+        lets callers measure request-to-latch latency including any pre-handler
+        delay. Neutralization afterwards runs with a bounded timeout; if it
         fails/times out the latch is kept and ``neutralization_confirmed`` is False.
         """
         if estop:
-            latch_started_ts = self._clock()
+            request_ts = self._clock() if request_started_ts is None else request_started_ts
             # --- Synchronous latch: no await before this point ---
             self._estop_latched = True
             self._running_bot = False
             self._control_generation += 1
             if self._safety is not None:
                 self._safety.latch_estop()
-            self._last_estop_latch_latency_s = max(0.0, self._clock() - latch_started_ts)
+            self._last_estop_latch_latency_s = max(0.0, self._clock() - request_ts)
             self._metrics.record_sample(
                 "estop_latch_latency_ms", self._last_estop_latch_latency_s * 1000.0
             )
+            self._estop_latch_sample_count += 1
 
             cur_task = asyncio.current_task()
             loop_task = self._loop_task
@@ -914,6 +934,7 @@ class NasServiceManager:
     def _metric_counter_overrides(self) -> dict[str, Any]:
         overrides: dict[str, Any] = {
             "browser_reconnect_count": self._browser_reconnect_count,
+            "watchdog_js_trigger_count": self._js_watchdog_trigger_count,
         }
         scheduler = self._scheduler
         if scheduler is not None:
@@ -922,9 +943,12 @@ class NasServiceManager:
         ocr_false_hits = getattr(self._bot, "ocr_cache_false_hits", None)
         if ocr_false_hits is not None:
             overrides["ocr_cache_false_hit_count"] = int(ocr_false_hits)
-        safety = self._safety
-        if safety is not None:
-            overrides["watchdog_trigger_count"] = int(safety.watchdog_trigger_count)
+            overrides["ocr_cache_false_hit_heuristic_count"] = int(ocr_false_hits)
+        python_watchdog = (
+            int(self._safety.watchdog_trigger_count) if self._safety is not None else 0
+        )
+        overrides["watchdog_trigger_count"] = python_watchdog
+        overrides["watchdog_python_trigger_count"] = python_watchdog
         return overrides
 
     def get_metrics_snapshot(self) -> dict[str, Any]:
@@ -984,6 +1008,9 @@ class NasServiceManager:
             if (not self.browser_connected and self._next_retry_ts > 0)
             else 0.0
         )
+        python_watchdog = (
+            self._safety.watchdog_trigger_count if self._safety is not None else 0
+        )
         return {
             "browser_connected": self.browser_connected,
             "browser_reconnect_count": self._browser_reconnect_count,
@@ -992,6 +1019,7 @@ class NasServiceManager:
             "paused": self._comms.paused,
             "estop": self.estop_active,
             "estop_latch_latency_ms": round(self._last_estop_latch_latency_s * 1000.0, 3),
+            "estop_latch_latency_sample_count": self._estop_latch_sample_count,
             "estop_neutralize_latency_ms": round(
                 self._last_estop_neutralize_latency_s * 1000.0, 3
             ),
@@ -1008,9 +1036,17 @@ class NasServiceManager:
             "safety_state_unknown": bool(
                 self._safety is not None and self._safety.applied_state_unknown
             ),
-            "watchdog_trigger_count": (
-                self._safety.watchdog_trigger_count if self._safety is not None else 0
-            ),
+            # Legacy Python-side alias kept for compatibility; JS side is separate
+            # and is null (unknown) unless actually collected.
+            "watchdog_trigger_count": python_watchdog,
+            "watchdog_python_trigger_count": python_watchdog,
+            "watchdog_js_trigger_count": self._js_watchdog_trigger_count,
+            "watchdog_js_trigger_count_collected": self._js_watchdog_trigger_count is not None,
+            "watchdog_trigger_counts": {
+                "python": python_watchdog,
+                "js": self._js_watchdog_trigger_count,
+                "js_collected": self._js_watchdog_trigger_count is not None,
+            },
             "error_count": self._error_count,
             "bot_mode": self._bot_mode,
             "cycle_count": self._cycle_count,
@@ -1081,6 +1117,9 @@ class NasServiceManager:
                 gen = self._control_generation
                 sess_gen = self._session_generation
 
+                # T0 = Python capture request initiation (CapturedFrame.timestamp is
+                # taken inside capturer.capture() right before page.evaluate; it is
+                # NOT the video frame ready timestamp).
                 frame = await capturer.capture(coop_layout="shared")
                 capture_done_ts = self._clock()
                 capture_ms = max(0.0, (capture_done_ts - frame.timestamp) * 1000.0)

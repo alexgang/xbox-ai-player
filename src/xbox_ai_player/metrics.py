@@ -50,9 +50,23 @@ COUNTER_METRICS: tuple[str, ...] = (
     "frames_dropped",
     "ocr_inference_count",
     "ocr_cache_false_hit_count",
+    "ocr_cache_false_hit_heuristic_count",
     "neutralize_failure_count",
     "scheduler_exit_count",
     "watchdog_trigger_count",
+    "watchdog_python_trigger_count",
+    "watchdog_js_trigger_count",
+)
+
+# Counters whose value is genuinely UNKNOWN until collected; they must be
+# reported as null rather than silently defaulting to 0.
+UNKNOWN_BY_DEFAULT_COUNTERS: frozenset[str] = frozenset({"watchdog_js_trigger_count"})
+
+# Legacy/compatibility counter names that must stay in sync with their newer
+# explicit counterparts.
+_ALIAS_COUNTER_GROUPS: tuple[tuple[str, str], ...] = (
+    ("watchdog_trigger_count", "watchdog_python_trigger_count"),
+    ("ocr_cache_false_hit_count", "ocr_cache_false_hit_heuristic_count"),
 )
 
 # Fixed timeline CSV columns (required pipeline fields first).
@@ -83,15 +97,52 @@ TIMELINE_CSV_FIELDS: tuple[str, ...] = (
 )
 
 LOCAL_PIPELINE_NOTE = (
-    "Local Pipeline Latency = T0 local video frame ready -> T5 browser virtual gamepad "
-    "state applied. It EXCLUDES Xbox console rendering, WebRTC encode/decode, and the "
-    "network return path; it is not a console-side end-to-end latency."
+    "Local Pipeline Latency = T0 Python capture request initiation (browser_capture.capture() "
+    "starts, BEFORE the page.evaluate round-trip; NOT video frame ready) -> T5 browser virtual "
+    "gamepad state applied. It includes local capture/JPEG extraction overhead and EXCLUDES "
+    "Xbox console rendering, WebRTC encode/decode, and the network return path; it is not a "
+    "console-side end-to-end latency."
 )
+
+METRIC_SEMANTICS: dict[str, str] = {
+    "t0_ts": (
+        "T0 = Python capture request initiation: time.perf_counter() taken by Python "
+        "immediately before issuing the browser capture call. It is NOT the video frame "
+        "ready/presented timestamp; capture_ms = T1 - T0 includes the browser page.evaluate round-trip."
+    ),
+    "watchdog_trigger_count": (
+        "Legacy compatibility alias for watchdog_python_trigger_count (Python SafetyGuard "
+        "watchdog only; it never includes the browser-side JS watchdog)."
+    ),
+    "watchdog_python_trigger_count": "Python-side SafetyGuard watchdog trigger count.",
+    "watchdog_js_trigger_count": (
+        "Browser-side JS watchdog trigger count. null means NOT COLLECTED (unknown), NOT 0; "
+        "a numeric 0 means it was collected and observed zero triggers."
+    ),
+    "ocr_cache_false_hit_count": (
+        "HEURISTIC ESTIMATE: coarse 16x9 cache signature matched while the finer 32x18 "
+        "signature differed beyond the configured threshold. Not a ground-truth OCR cache "
+        "error count; such frames are re-run through OCR."
+    ),
+    "ocr_cache_false_hit_heuristic_count": (
+        "Explicit heuristic-name alias kept in sync with ocr_cache_false_hit_count."
+    ),
+    "estop_latch_latency_ms": (
+        "From E-STOP request handling start (or supplied request_started_ts) to synchronous "
+        "logical latch completion. Sample size n is preserved in metrics.estop_latch_latency_ms.count, "
+        "snapshot.estop_latch_latency_sample_count, and KPI sample_size."
+    ),
+}
 
 
 @dataclass
 class PipelineContext:
-    """Timing/identity context carried from frame capture to controller dispatch."""
+    """Timing/identity context carried from frame capture to controller dispatch.
+
+    ``t0_ts`` is the Python capture request initiation timestamp taken by
+    ``BrowserFrameCapturer.capture()`` immediately before the browser evaluate
+    call; it is NOT the video frame ready timestamp.
+    """
 
     frame_id: int
     decision_id: int
@@ -275,7 +326,10 @@ KPI_SPECS: tuple[dict[str, Any], ...] = (
         "stat": "p95",
         "op": "<=",
         "target": 15.0,
-        "description": "Time to dispatch a gamepad state to the browser virtual gamepad.",
+        "description": (
+            "Time to dispatch a gamepad state to the browser virtual gamepad "
+            "(sampled exactly once per successful controller write)."
+        ),
     },
     {
         "key": "local_pipeline_p95_ms",
@@ -354,7 +408,10 @@ class PerformanceMonitor:
         self._aggregates: dict[str, MetricAggregate] = {
             name: MetricAggregate(maxlen=self.max_samples) for name in TIMING_METRICS
         }
-        self._counters: dict[str, int] = {name: 0 for name in COUNTER_METRICS}
+        self._counters: dict[str, int | None] = {
+            name: (None if name in UNKNOWN_BY_DEFAULT_COUNTERS else 0)
+            for name in COUNTER_METRICS
+        }
         self._timeline: deque[PipelineTimelineRecord] = deque(maxlen=self.max_timeline_records)
         self._capture_timestamps: deque[float] = deque(maxlen=240)
         self._last_capture_ts: float | None = None
@@ -371,7 +428,15 @@ class PerformanceMonitor:
         agg.add(value_ms)
 
     def increment_counter(self, name: str, delta: int = 1) -> None:
-        self._counters[name] = self._counters.get(name, 0) + int(delta)
+        targets: tuple[str, ...] = (name,)
+        for alias_group in _ALIAS_COUNTER_GROUPS:
+            if name in alias_group:
+                targets = alias_group
+                break
+        for target in targets:
+            current = self._counters.get(target)
+            base = 0 if current is None else int(current)
+            self._counters[target] = base + int(delta)
 
     def record_capture(self, *, capture_ts: float, capture_ms: float) -> None:
         self._counters["frames_captured"] = self._counters.get("frames_captured", 0) + 1
@@ -390,14 +455,38 @@ class PerformanceMonitor:
     def record_stale_frame(self) -> None:
         self._counters["stale_frame_count"] = self._counters.get("stale_frame_count", 0) + 1
 
-    def record_timeline(self, record: PipelineTimelineRecord) -> None:
-        self._timeline.append(record)
-        if record.action_applied:
-            self.record_sample("controller_dispatch_latency_ms", record.controller_dispatch_ms)
+    def record_dispatch_applied(
+        self,
+        *,
+        controller_dispatch_ms: float,
+        browser_apply_ms: float,
+        record: PipelineTimelineRecord | None = None,
+    ) -> None:
+        """Single sampling entry for a successful controller write.
+
+        Every successful write is sampled exactly once here (controller dispatch
+        latency and browser apply latency), optionally appending its Pipeline
+        Timeline record and its associated scheduler/pipeline samples.
+        """
+        if record is not None:
+            self._timeline.append(record)
+        self.record_sample("controller_dispatch_latency_ms", controller_dispatch_ms)
+        self.record_sample("browser_apply_latency_ms", browser_apply_ms)
+        if record is not None:
             self.record_sample("scheduler_wait_ms", record.scheduler_wait_ms)
             self.record_sample("local_pipeline_latency_ms", record.observation_age_ms)
             if record.observation_age_ms > self.stale_frame_threshold_ms:
                 self.increment_counter("stale_action_executed")
+
+    def record_timeline(self, record: PipelineTimelineRecord) -> None:
+        if record.action_applied:
+            self.record_dispatch_applied(
+                controller_dispatch_ms=record.controller_dispatch_ms,
+                browser_apply_ms=record.browser_apply_ms,
+                record=record,
+            )
+        else:
+            self._timeline.append(record)
 
     # ------------------------------------------------------------------
     # Read / export
@@ -461,10 +550,13 @@ class PerformanceMonitor:
             metric = spec["metric"]
             op = spec["op"]
             target = float(spec["target"])
+            sample_size: int | None = None
             if spec["stat"] == "count":
-                observed: float | None = float(counters.get(metric, 0))
+                observed: float | None = float(counters.get(metric, 0) or 0)
             else:
-                observed = metrics_snapshot.get(metric, {}).get(spec["stat"])
+                metric_snap = metrics_snapshot.get(metric, {})
+                observed = metric_snap.get(spec["stat"])
+                sample_size = int(metric_snap.get("count", 0))
             if observed is None:
                 passed: bool | None = None
                 status = "insufficient_data"
@@ -485,6 +577,7 @@ class PerformanceMonitor:
                 "observed": round(float(observed), 3) if observed is not None else None,
                 "pass": passed,
                 "status": status,
+                "sample_size": sample_size,
                 "description": spec["description"],
             }
         return results
@@ -496,22 +589,50 @@ class PerformanceMonitor:
         counter_overrides: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         metrics_snapshot = {name: agg.snapshot() for name, agg in self._aggregates.items()}
-        counters = dict(self._counters)
+        counters: dict[str, Any] = dict(self._counters)
         if counter_overrides:
             for key, value in counter_overrides.items():
-                if value is not None:
-                    counters[key] = int(value)
-        captured = int(counters.get("frames_captured", 0))
-        dropped = int(counters.get("frames_dropped", 0))
+                if value is None:
+                    if key in UNKNOWN_BY_DEFAULT_COUNTERS:
+                        counters[key] = None
+                    continue
+                counters[key] = int(value)
+        # Keep legacy/new alias counters consistent when only one was supplied.
+        for alias_a, alias_b in _ALIAS_COUNTER_GROUPS:
+            value_a = counters.get(alias_a)
+            value_b = counters.get(alias_b)
+            if not value_a and value_b:
+                counters[alias_a] = value_b
+            elif value_a and not value_b:
+                counters[alias_b] = value_a
+        for name in UNKNOWN_BY_DEFAULT_COUNTERS:
+            counters.setdefault(name, None)
+        captured = int(counters.get("frames_captured", 0) or 0)
+        dropped = int(counters.get("frames_dropped", 0) or 0)
         total_frames = captured + dropped
         drop_rate = (dropped / total_frames) if total_frames > 0 else 0.0
         kpis = self._evaluate_kpis(metrics_snapshot, counters)
+        python_watchdog = int(counters.get("watchdog_python_trigger_count") or 0)
+        js_watchdog = counters.get("watchdog_js_trigger_count")
+        estop_latch_n = int(metrics_snapshot.get("estop_latch_latency_ms", {}).get("count", 0))
         return {
             "schema_version": "2.0B",
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "stale_frame_threshold_ms": self.stale_frame_threshold_ms,
             "metrics": metrics_snapshot,
             "counters": counters,
+            "watchdog_trigger_counts": {
+                "python": python_watchdog,
+                "js": js_watchdog,
+                "js_collected": js_watchdog is not None,
+                "note": (
+                    "python = Python SafetyGuard watchdog triggers (legacy counters.watchdog_trigger_count "
+                    "mirrors python); js = browser-side JS watchdog triggers, null when NOT collected "
+                    "(unknown, never silently 0); numeric 0 means collected and observed zero."
+                ),
+            },
+            "estop_latch_latency_sample_count": estop_latch_n,
+            "metric_semantics": dict(METRIC_SEMANTICS),
             "frame_drop_rate": round(drop_rate, 4),
             "frame_drop_percent": round(drop_rate * 100.0, 2),
             "frame_drop_reasons": dict(self._frame_drop_reasons),
@@ -520,7 +641,10 @@ class PerformanceMonitor:
             "timeline_capacity": self.max_timeline_records,
             "kpis": kpis,
             "clock_sources": {
-                "monotonic": "time.perf_counter() used for T0-T5, frame age, and latencies",
+                "monotonic": (
+                    "time.perf_counter() used for T0-T5, frame age, and latencies; T0 is Python "
+                    "capture request initiation (NOT video frame ready)"
+                ),
                 "wall": "time.time() used only for recorded_at_ts / generated_at timestamps",
             },
             "system": system or {},
@@ -529,6 +653,16 @@ class PerformanceMonitor:
                 "Latency KPIs are evaluated at P95; capture FPS / bot loop / scheduler tick KPIs at P50 (median).",
                 "All timeline latencies use the monotonic clock source (clock_source=monotonic_perf_counter); "
                 "recorded_at_ts is wall-clock time and is not used for latency math.",
+                "T0 is Python capture request initiation (capture() call start), NOT video frame ready; "
+                "capture_ms = T1 - T0 includes the browser evaluate round-trip and JPEG extraction.",
+                "Watchdog trigger counts are split: watchdog_python_trigger_count covers Python SafetyGuard only "
+                "(legacy watchdog_trigger_count mirrors it); watchdog_js_trigger_count is the browser JS watchdog "
+                "count and is null/unknown when not collected (a numeric 0 means collected and zero).",
+                "OCR cache false-hit metrics (ocr_cache_false_hit_count and "
+                "ocr_cache_false_hit_heuristic_count) are HEURISTIC estimates from coarse/fine signature deltas, "
+                "not ground-truth OCR error counts.",
+                "E-STOP latch latency keeps sample size n in metrics.estop_latch_latency_ms.count, "
+                "snapshot.estop_latch_latency_sample_count, and KPI sample_size.",
                 "JSON export embeds snapshot P50/P95/P99 plus raw timeline; timeline CSV exports raw "
                 "per-frame/decision rows; summary CSV (/api/metrics/export/summary.csv) exports P50/P95/P99 per metric.",
                 "System CPU/memory are sampled via the Python standard library; GPU metrics "

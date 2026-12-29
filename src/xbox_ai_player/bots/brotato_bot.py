@@ -2089,7 +2089,7 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
 
     @property
     def ocr_cache_false_hits(self) -> int:
-        """Phase 2.0B OCR static-frame cache suspected false-hit counter."""
+        """Phase 2.0B OCR static-frame cache heuristic false-hit estimate (not ground truth)."""
         return self._ocr.cache_false_hits
 
     @property
