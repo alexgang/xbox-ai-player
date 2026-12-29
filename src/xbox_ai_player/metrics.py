@@ -27,8 +27,13 @@ TIMING_METRICS: tuple[str, ...] = (
     "combat_vision_latency_ms",
     "decision_latency_ms",
     "controller_dispatch_latency_ms",
+    "browser_apply_latency_ms",
     "scheduler_jitter_ms",
     "scheduler_wait_ms",
+    "scheduler_tick_hz",
+    "bot_loop_hz",
+    "event_loop_lag_ms",
+    "frame_age_ms",
     "ocr_inference_ms",
     "local_pipeline_latency_ms",
     "estop_latch_latency_ms",
@@ -44,6 +49,10 @@ COUNTER_METRICS: tuple[str, ...] = (
     "frames_captured",
     "frames_dropped",
     "ocr_inference_count",
+    "ocr_cache_false_hit_count",
+    "neutralize_failure_count",
+    "scheduler_exit_count",
+    "watchdog_trigger_count",
 )
 
 # Fixed timeline CSV columns (required pipeline fields first).
@@ -67,6 +76,10 @@ TIMELINE_CSV_FIELDS: tuple[str, ...] = (
     "t5_ts",
     "recorded_at_ts",
     "drop_reason",
+    "ocr_ms",
+    "browser_apply_ms",
+    "frame_age_ms",
+    "clock_source",
 )
 
 LOCAL_PIPELINE_NOTE = (
@@ -91,6 +104,7 @@ class PipelineContext:
     capture_ms: float
     vision_ms: float
     decision_ms: float
+    ocr_ms: float = 0.0
 
 
 @dataclass
@@ -116,6 +130,11 @@ class PipelineTimelineRecord:
     t5_ts: float | None = None
     recorded_at_ts: float = field(default_factory=time.time)
     drop_reason: str = ""
+    # Phase 2.0B completeness fields (backward-compatible defaults).
+    ocr_ms: float = 0.0
+    browser_apply_ms: float = 0.0
+    frame_age_ms: float = 0.0
+    clock_source: str = "monotonic_perf_counter"
 
     def to_export_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -126,6 +145,9 @@ class PipelineTimelineRecord:
             "scheduler_wait_ms",
             "controller_dispatch_ms",
             "observation_age_ms",
+            "ocr_ms",
+            "browser_apply_ms",
+            "frame_age_ms",
         ):
             data[key] = round(float(data[key]), 3)
         return data
@@ -209,6 +231,24 @@ KPI_SPECS: tuple[dict[str, Any], ...] = (
         "op": ">=",
         "target": 25.0,
         "description": "Median capture FPS measured from consecutive local frame captures.",
+    },
+    {
+        "key": "bot_loop_hz",
+        "label": "Bot Loop >= 25 Hz (P50)",
+        "metric": "bot_loop_hz",
+        "stat": "p50",
+        "op": ">=",
+        "target": 25.0,
+        "description": "Median local bot loop cycle rate (one capture->decide->submit cycle).",
+    },
+    {
+        "key": "scheduler_tick_hz",
+        "label": "Scheduler 60 Hz (P50)",
+        "metric": "scheduler_tick_hz",
+        "stat": "p50",
+        "op": ">=",
+        "target": 60.0,
+        "description": "Median actual 60 Hz control scheduler tick rate.",
     },
     {
         "key": "combat_vision_p95_ms",
@@ -377,6 +417,29 @@ class PerformanceMonitor:
             writer.writerow({key: row.get(key, "") for key in TIMELINE_CSV_FIELDS})
         return buf.getvalue()
 
+    def summary_csv(self) -> str:
+        """Export an aggregate CSV with Average / P50 / P95 / P99 per timing metric."""
+        buf = io.StringIO()
+        fields = ["metric", "count", "avg", "p50", "p95", "p99", "min", "max", "last"]
+        writer = csv.DictWriter(buf, fieldnames=fields, lineterminator="\n")
+        writer.writeheader()
+        for name in sorted(self._aggregates):
+            snap = self._aggregates[name].snapshot()
+            writer.writerow(
+                {
+                    "metric": name,
+                    "count": snap["count"],
+                    "avg": snap["avg"],
+                    "p50": snap["p50"],
+                    "p95": snap["p95"],
+                    "p99": snap["p99"],
+                    "min": snap["min"],
+                    "max": snap["max"],
+                    "last": snap["last"],
+                }
+            )
+        return buf.getvalue()
+
     def _capture_fps_window(self) -> float | None:
         if len(self._capture_timestamps) < 2:
             return None
@@ -456,10 +519,18 @@ class PerformanceMonitor:
             "timeline_count": len(self._timeline),
             "timeline_capacity": self.max_timeline_records,
             "kpis": kpis,
+            "clock_sources": {
+                "monotonic": "time.perf_counter() used for T0-T5, frame age, and latencies",
+                "wall": "time.time() used only for recorded_at_ts / generated_at timestamps",
+            },
             "system": system or {},
             "notes": [
                 LOCAL_PIPELINE_NOTE,
-                "Latency KPIs are evaluated at P95; capture FPS KPI at P50 (median).",
+                "Latency KPIs are evaluated at P95; capture FPS / bot loop / scheduler tick KPIs at P50 (median).",
+                "All timeline latencies use the monotonic clock source (clock_source=monotonic_perf_counter); "
+                "recorded_at_ts is wall-clock time and is not used for latency math.",
+                "JSON export embeds snapshot P50/P95/P99 plus raw timeline; timeline CSV exports raw "
+                "per-frame/decision rows; summary CSV (/api/metrics/export/summary.csv) exports P50/P95/P99 per metric.",
                 "System CPU/memory are sampled via the Python standard library; GPU metrics "
                 "degrade to null with gpu_note when no supported probe is available.",
             ],

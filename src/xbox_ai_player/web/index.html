@@ -122,6 +122,7 @@
       <div class="row" style="gap:6px;">
         <button class="slate" style="min-height:32px;padding:6px 10px;font-size:12px;flex:0 0 auto;" onclick="exportMetrics('json')">⬇ 导出 JSON</button>
         <button class="slate" style="min-height:32px;padding:6px 10px;font-size:12px;flex:0 0 auto;" onclick="exportMetrics('csv')">⬇ 导出 CSV</button>
+        <button class="slate" style="min-height:32px;padding:6px 10px;font-size:12px;flex:0 0 auto;" onclick="exportMetrics('summary.csv')">⬇ 导出指标 CSV</button>
       </div>
     </div>
     <div id="metricsGrid" class="metrics" style="grid-template-columns: repeat(3, 1fr);">
@@ -440,12 +441,23 @@
         lines.push(
           `帧丢弃率: ${fmtMetric(m.frame_drop_percent, "%")} · 陈旧帧: ${counters.stale_frame_count ?? 0}` +
           ` · Stale Action: ${counters.stale_action_executed ?? 0} · 误过期: ${counters.incorrect_expiration_count ?? 0}` +
-          ` · OCR P95: ${fmtMetric(pick("ocr_inference_ms", "p95"), "ms")}`
+          ` · OCR P95: ${fmtMetric(pick("ocr_inference_ms", "p95"), "ms")}` +
+          ` · OCR缓存误命中: ${counters.ocr_cache_false_hit_count ?? 0}`
         );
         lines.push(
           `急停锁存 P95: ${fmtMetric(pick("estop_latch_latency_ms", "p95"), "ms")}` +
           ` · 回中确认 P95: ${fmtMetric(pick("estop_neutralize_latency_ms", "p95"), "ms")}` +
+          ` · 回中失败: ${counters.neutralize_failure_count ?? 0}` +
+          ` · Watchdog: ${counters.watchdog_trigger_count ?? 0}` +
+          ` · 调度器退出: ${counters.scheduler_exit_count ?? 0}` +
           ` · 重连次数: ${counters.browser_reconnect_count ?? 0}`
+        );
+        lines.push(
+          `Bot: ${fmtMetric(pick("bot_loop_hz", "p50"), "Hz")}` +
+          ` · 调度: ${fmtMetric(pick("scheduler_tick_hz", "p50"), "Hz")}` +
+          ` · 事件循环延迟 P95: ${fmtMetric(pick("event_loop_lag_ms", "p95"), "ms")}` +
+          ` · 帧龄 P95: ${fmtMetric(pick("frame_age_ms", "p95"), "ms")}` +
+          ` · 浏览器应用 P95: ${fmtMetric(pick("browser_apply_latency_ms", "p95"), "ms")}`
         );
         lines.push(
           `CPU: ${fmtMetric(sys.cpu_process_percent, "%")} · 内存: ${fmtMetric(sys.memory_process_mb, "MB")}` +

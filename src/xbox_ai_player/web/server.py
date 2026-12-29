@@ -99,6 +99,18 @@ def create_app(
             },
         )
 
+    @app.get("/api/metrics/export/summary.csv")
+    async def export_metrics_summary_csv() -> Response:
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        return Response(
+            content=manager.export_metrics_summary_csv(),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="xbox_ai_metrics_summary_{stamp}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
+
     @app.post("/api/browser/open")
     async def open_browser() -> dict[str, Any]:
         try:

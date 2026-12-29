@@ -135,6 +135,8 @@ class NasServiceManager:
         self._active_connect_tasks: set[asyncio.Task[Any]] = set()
         self._in_flight_control_tasks: set[asyncio.Task[Any]] = set()
         self._pause_epoch: int = 0
+        self._pause_intent_version: int = 0
+        self._start_intent_version: int = 0
         self._last_estop_latch_latency_s: float = 0.0
         self._last_estop_neutralize_latency_s: float = 0.0
         self._metrics = PerformanceMonitor()
@@ -254,6 +256,7 @@ class NasServiceManager:
                 scheduler_stopped = False
                 neutralized = False
                 errors.append(self._record_error("scheduler_stop", exc))
+                self._metrics.increment_counter("neutralize_failure_count")
                 # Retain failed resources so a later cleanup/reset can retry confirmation.
                 self._scheduler = scheduler
                 self._safety = safety
@@ -264,6 +267,7 @@ class NasServiceManager:
                 scheduler_stopped = False
                 neutralized = False
                 errors.append(self._record_error("cleanup_neutralize", exc))
+                self._metrics.increment_counter("neutralize_failure_count")
                 self._safety = safety
 
         if session is not None:
@@ -381,6 +385,7 @@ class NasServiceManager:
                     )
                 except Exception as exc:
                     self._record_error("reconnect_neutralize", exc)
+                    self._metrics.increment_counter("neutralize_failure_count")
                 async with self._lock:
                     if self._session is not None or self._scheduler is not None:
                         await self._cleanup_browser_locked()
@@ -391,8 +396,10 @@ class NasServiceManager:
             return self.get_status()
 
     async def _neutralize_for_reconnect(self) -> None:
+        # Generation invalidation happens synchronously before any lock/I/O wait,
+        # so stale decisions/taps cannot survive a reconnect request.
+        self._control_generation += 1
         async with self._control_lock:
-            self._control_generation += 1
             if self._scheduler is not None:
                 await self._scheduler.clear_and_neutralize()
             elif self._safety is not None:
@@ -447,6 +454,8 @@ class NasServiceManager:
     async def start_bot(self, *, bot_mode: str | None = None, loop_hz: float | None = None) -> dict[str, Any]:
         """Start the local zero-latency bot loop. Never auto-clears a latched E-STOP."""
         async with self._track_control_task():
+            self._start_intent_version += 1
+            start_intent_version = self._start_intent_version
             generation = self._control_generation
             if self.estop_active:
                 raise EmergencyStopActiveError(
@@ -456,7 +465,15 @@ class NasServiceManager:
             await self.ensure_browser()
 
             async with self._control_lock:
-                if self.estop_active or generation != self._control_generation:
+                if self.estop_active:
+                    raise EmergencyStopActiveError(
+                        "Emergency stop is latched. Call /api/estop/reset explicitly before starting."
+                    )
+                if generation != self._control_generation:
+                    # Overlapping Start clicks (newer intent) or an already-running bot
+                    # are coalesced; a STOP/E-STOP/Reset boundary invalidates the request.
+                    if start_intent_version != self._start_intent_version or self.bot_running:
+                        return self.get_status()
                     raise EmergencyStopActiveError(
                         "Start request expired across STOP/E-STOP/reset boundary."
                     )
@@ -467,6 +484,9 @@ class NasServiceManager:
 
                 await self._safety.set_paused(False)
                 self._pause_epoch += 1
+                # Start also advances the control generation so decisions/taps issued
+                # before Start can never be applied after it.
+                self._control_generation += 1
                 self._comms.handle_line("/resume")
                 self._last_error = None
 
@@ -542,23 +562,36 @@ class NasServiceManager:
                 "estop_neutralize_latency_ms", self._last_estop_neutralize_latency_s * 1000.0
             )
             self._neutralization_confirmed = neutralized
+            if not neutralized:
+                self._metrics.increment_counter("neutralize_failure_count")
             return self.get_status()
 
         async with self._track_control_task():
-            async with self._control_lock:
-                self._running_bot = False
-                self._control_generation += 1
-                self._pause_epoch += 1
-                self._comms.handle_line("/resume")
-                loop_task = self._loop_task
-                self._loop_task = None
+            # --- Synchronous generation invalidation: MUST NOT wait for control I/O ---
+            self._running_bot = False
+            self._control_generation += 1
+            self._pause_epoch += 1
+            self._comms.handle_line("/resume")
+            loop_task = self._loop_task
+            self._loop_task = None
 
-            if loop_task is not None:
-                loop_task.cancel()
+            cur_task = asyncio.current_task()
+            to_cancel: list[asyncio.Task[Any]] = []
+            if loop_task is not None and loop_task is not cur_task and not loop_task.done():
+                to_cancel.append(loop_task)
+            for task in list(self._in_flight_control_tasks):
+                if task is not cur_task and task not in to_cancel and not task.done():
+                    to_cancel.append(task)
+            for task in to_cancel:
+                task.cancel()
+            if to_cancel:
                 try:
-                    await loop_task
-                except asyncio.CancelledError:
-                    pass
+                    await asyncio.wait_for(
+                        asyncio.gather(*to_cancel, return_exceptions=True),
+                        timeout=self._in_flight_cancel_timeout_s,
+                    )
+                except asyncio.TimeoutError as exc:
+                    self._record_error("stop_cancel_in_flight", exc)
 
             neutralize_started_ts = self._clock()
             neutralized = False
@@ -576,6 +609,8 @@ class NasServiceManager:
                 "estop_neutralize_latency_ms", self._last_estop_neutralize_latency_s * 1000.0
             )
             self._neutralization_confirmed = neutralized
+            if not neutralized:
+                self._metrics.increment_counter("neutralize_failure_count")
             return self.get_status()
 
     async def reset_estop(self) -> dict[str, Any]:
@@ -589,6 +624,7 @@ class NasServiceManager:
                 # keep the latch, keep the recovery error visible.
                 self._estop_latched = True
                 self._neutralization_confirmed = False
+                self._metrics.increment_counter("neutralize_failure_count")
                 if self._safety is not None:
                     self._safety.latch_estop()
                 raise NeutralizationError(
@@ -603,6 +639,7 @@ class NasServiceManager:
                 self._estop_latched = True
                 if self._session is not None and self._scheduler is None and self._safety is None:
                     self._neutralization_confirmed = False
+                    self._metrics.increment_counter("neutralize_failure_count")
                     err_msg = self._record_error(
                         "Controller neutralization failed",
                         RuntimeError("controller state unknown for active browser session"),
@@ -617,6 +654,7 @@ class NasServiceManager:
                     )
                 except Exception as exc:
                     self._neutralization_confirmed = False
+                    self._metrics.increment_counter("neutralize_failure_count")
                     if self._safety is not None:
                         self._safety.latch_estop()
                     err_msg = self._record_error("Controller neutralization failed", exc)
@@ -659,13 +697,27 @@ class NasServiceManager:
 
     async def set_paused(self, paused: bool) -> dict[str, Any]:
         async with self._track_control_task():
+            # Version every Pause/Resume click synchronously so overlapping clicks can
+            # be ordered and a Resume re-checks the latest user intent before applying.
+            self._pause_intent_version += 1
+            intent_version = self._pause_intent_version
+            if not paused and self.estop_active:
+                raise EmergencyStopActiveError(
+                    "Emergency stop is latched. Reset E-STOP explicitly before resuming."
+                )
             async with self._control_lock:
+                if intent_version != self._pause_intent_version:
+                    # A newer Pause/Resume click superseded this one; let it win.
+                    return self.get_status()
                 if not paused and self.estop_active:
                     raise EmergencyStopActiveError(
                         "Emergency stop is latched. Reset E-STOP explicitly before resuming."
                     )
                 self._comms.handle_line("/pause" if paused else "/resume")
                 self._pause_epoch += 1
+                # Pause/Resume advance the control generation so decisions/taps taken
+                # before Pause are invalid after Resume.
+                self._control_generation += 1
                 if self._safety is not None:
                     try:
                         await self._safety.set_paused(paused)
@@ -770,6 +822,9 @@ class NasServiceManager:
                 t4_ts=None,
                 t5_ts=None,
                 drop_reason=reason,
+                ocr_ms=round(float(getattr(pipeline, "ocr_ms", 0.0) or 0.0), 3),
+                browser_apply_ms=0.0,
+                frame_age_ms=round(max(0.0, (now - pipeline.t0_ts) * 1000.0), 3),
             )
         )
 
@@ -864,6 +919,12 @@ class NasServiceManager:
         if scheduler is not None:
             overrides["expired_plan_count"] = scheduler.expired_plan_count
             overrides["incorrect_expiration_count"] = scheduler.incorrect_expiration_count
+        ocr_false_hits = getattr(self._bot, "ocr_cache_false_hits", None)
+        if ocr_false_hits is not None:
+            overrides["ocr_cache_false_hit_count"] = int(ocr_false_hits)
+        safety = self._safety
+        if safety is not None:
+            overrides["watchdog_trigger_count"] = int(safety.watchdog_trigger_count)
         return overrides
 
     def get_metrics_snapshot(self) -> dict[str, Any]:
@@ -890,6 +951,10 @@ class NasServiceManager:
 
     def export_metrics_csv(self) -> str:
         return self._metrics.timeline_csv()
+
+    def export_metrics_summary_csv(self) -> str:
+        """Export P50/P95/P99 aggregate metrics CSV."""
+        return self._metrics.summary_csv()
 
     def get_status(self) -> dict[str, Any]:
         telemetry_dict: dict[str, Any] = {}
@@ -934,7 +999,18 @@ class NasServiceManager:
             "control_state": self.control_state,
             "control_generation": self._control_generation,
             "session_generation": self._session_generation,
+            "pause_epoch": self._pause_epoch,
             "stale_decision_drops": self._stale_decision_drops,
+            "scheduler_running": bool(self._scheduler is not None and self._scheduler.running),
+            "scheduler_last_fault": (
+                self._scheduler.last_fault if self._scheduler is not None else None
+            ),
+            "safety_state_unknown": bool(
+                self._safety is not None and self._safety.applied_state_unknown
+            ),
+            "watchdog_trigger_count": (
+                self._safety.watchdog_trigger_count if self._safety is not None else 0
+            ),
             "error_count": self._error_count,
             "bot_mode": self._bot_mode,
             "cycle_count": self._cycle_count,
@@ -1042,6 +1118,7 @@ class NasServiceManager:
                 observation_age_at_decision_ms = max(
                     0.0, (decision_ready_ts - frame.timestamp) * 1000.0
                 )
+                self._metrics.record_sample("frame_age_ms", observation_age_at_decision_ms)
                 if observation_age_at_decision_ms > self._metrics.stale_frame_threshold_ms:
                     self._metrics.record_stale_frame()
                 t2_ts = max(
@@ -1060,6 +1137,7 @@ class NasServiceManager:
                     capture_ms=round(capture_ms, 3),
                     vision_ms=round(vision_ms, 3),
                     decision_ms=round(bot_decision_ms, 3),
+                    ocr_ms=round(ocr_ms, 3),
                 )
 
                 accepted = await self.submit_decision(
@@ -1080,6 +1158,7 @@ class NasServiceManager:
                 dt_cycle = max(0.001, now - last_tick)
                 last_tick = now
                 self._actual_hz = 0.8 * self._actual_hz + 0.2 * (1.0 / dt_cycle)
+                self._metrics.record_sample("bot_loop_hz", 1.0 / dt_cycle)
 
                 proc_ms = (
                     self._bot.telemetry.process_ms

@@ -45,16 +45,27 @@ def _compact(s: str) -> str:
 class BrotatoOcrReader:
     """Lazy-initialized RapidOCR wrapper with lightweight 16x9 frame-diff caching."""
 
-    def __init__(self, *, diff_threshold: float = 2.2) -> None:
+    def __init__(
+        self,
+        *,
+        diff_threshold: float = 2.2,
+        cache_false_hit_threshold: float = 6.0,
+    ) -> None:
         self._engine: Any = None
         self._init_failed: bool = False
         self._diff_threshold = diff_threshold
+        self._cache_false_hit_threshold = max(0.0, float(cache_false_hit_threshold))
         self._last_sig: np.ndarray | None = None
+        self._last_fine_sig: np.ndarray | None = None
         self._last_boxes: list[OcrBox] = []
         # Phase 2.0B OCR inference timing counters (cumulative, monotonic).
         self.inference_calls: int = 0
         self.total_inference_ms: float = 0.0
         self.last_inference_ms: float = 0.0
+        # Phase 2.0B static-frame cache diagnostics: coarse 16x9 cache hit that the
+        # finer 32x18 signature shows is actually a changed frame (false hit).
+        self.cache_hits: int = 0
+        self.cache_false_hits: int = 0
 
     @property
     def available(self) -> bool:
@@ -82,6 +93,7 @@ class BrotatoOcrReader:
 
     def reset_cache(self) -> None:
         self._last_sig = None
+        self._last_fine_sig = None
         self._last_boxes = []
 
     @staticmethod
@@ -98,19 +110,46 @@ class BrotatoOcrReader:
         ) // 10
         return gray.astype(np.float32)
 
+    @staticmethod
+    def _fine_signature(rgb: np.ndarray) -> np.ndarray:
+        """Higher-resolution signature used to detect coarse-cache false hits."""
+        h, w, _ = rgb.shape
+        sy = max(1, h // 18)
+        sx = max(1, w // 32)
+        small = rgb[::sy, ::sx, :][:18, :32, :]
+        gray = (
+            small[:, :, 0].astype(np.uint16) * 3
+            + small[:, :, 1].astype(np.uint16) * 6
+            + small[:, :, 2].astype(np.uint16)
+        ) // 10
+        return gray.astype(np.float32)
+
     def read_frame(self, rgb: np.ndarray, *, force: bool = False) -> list[OcrBox]:
         """Run OCR on an RGB frame, reusing cached boxes when static and skipping blank synthetic frames."""
         self.last_inference_ms = 0.0
         if rgb.size == 0 or not self.available:
             return []
         sig = self._signature(rgb)
+        fine_sig = self._fine_signature(rgb)
         if (
             not force
             and self._last_sig is not None
             and self._last_sig.shape == sig.shape
             and float(np.abs(sig - self._last_sig).mean()) < self._diff_threshold
         ):
-            return self._last_boxes
+            false_hit = False
+            if (
+                self._last_fine_sig is not None
+                and self._last_fine_sig.shape == fine_sig.shape
+            ):
+                fine_diff = float(np.abs(fine_sig - self._last_fine_sig).mean())
+                false_hit = fine_diff >= self._cache_false_hit_threshold
+            if not false_hit:
+                self.cache_hits += 1
+                return self._last_boxes
+            # Coarse 16x9 diff matched but the finer signature changed: count the
+            # suspected false cache hit and fall through to a real OCR recompute.
+            self.cache_false_hits += 1
 
         # Fast blank/synthetic-frame skip (< 0.2ms): real game UI screens have hundreds of sharp text edges
         if not force:
@@ -125,6 +164,7 @@ class BrotatoOcrReader:
             ) // 10
             if int((np.abs(np.diff(gl, axis=1)) > 35).sum()) < 18:
                 self._last_sig = sig
+                self._last_fine_sig = fine_sig
                 self._last_boxes = []
                 return []
 
@@ -185,6 +225,7 @@ class BrotatoOcrReader:
                 )
 
         self._last_sig = sig
+        self._last_fine_sig = fine_sig
         self._last_boxes = boxes
         return boxes
 

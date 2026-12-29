@@ -2088,6 +2088,11 @@ class BrotatoPotentialFieldBot(LocalBotPolicy):
         self._last_stats: dict[str, float] = {}
 
     @property
+    def ocr_cache_false_hits(self) -> int:
+        """Phase 2.0B OCR static-frame cache suspected false-hit counter."""
+        return self._ocr.cache_false_hits
+
+    @property
     def debug_jpeg(self) -> bytes | None:
         """Lazily render annotated radar JPEG only when polled by the Web UI."""
         if not self.cfg.render_debug_overlay:

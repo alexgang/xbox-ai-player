@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import abc
+import asyncio
 import time
 
 from xbox_ai_player.controller.types import GamepadState
@@ -24,8 +25,25 @@ class ControllerBackend(abc.ABC):
         return None
 
 
+class ControllerCommunicationError(RuntimeError):
+    """Raised when a controller write fails or times out; applied state is UNKNOWN."""
+
+
 class SafetyGuard(ControllerBackend):
-    """Safety wrapper enforcing Guide-button lock, deadman watchdog, and emergency stop."""
+    """Safety wrapper enforcing Guide-button lock, deadman watchdog, and emergency stop.
+
+    Reliability contract:
+    - ``last_applied_state`` is only updated AFTER the backend reports success. A
+      communication anomaly marks the applied state as UNKNOWN instead of falsely
+      claiming neutral, so a later reset can never be skipped.
+    - All backend writes are serialized behind an internal I/O lock with a bounded
+      timeout (``io_timeout_s``). If E-STOP / pause becomes latched while a write
+      is in flight, the guard immediately re-neutralizes so a late command cannot
+      override the reset.
+    - Neutralization retries a limited number of times with capped exponential
+      backoff (``comm_retry_attempts`` / ``comm_retry_base_delay_s`` /
+      ``comm_retry_max_delay_s``) and never clears E-STOP on failure.
+    """
 
     def __init__(
         self,
@@ -34,15 +52,31 @@ class SafetyGuard(ControllerBackend):
         allow_guide_button: bool = False,
         watchdog_timeout_s: float = 1.6,
         clock: callable = time.monotonic,
+        io_timeout_s: float = 2.0,
+        comm_retry_attempts: int = 2,
+        comm_retry_base_delay_s: float = 0.05,
+        comm_retry_max_delay_s: float = 0.4,
     ) -> None:
         self._backend = backend
         self.allow_guide_button = allow_guide_button
         self.watchdog_timeout_s = watchdog_timeout_s
         self._clock = clock
+        self.io_timeout_s = max(0.05, float(io_timeout_s))
+        self.comm_retry_attempts = max(0, int(comm_retry_attempts))
+        self.comm_retry_base_delay_s = max(0.0, float(comm_retry_base_delay_s))
+        self.comm_retry_max_delay_s = max(
+            self.comm_retry_base_delay_s, float(comm_retry_max_delay_s)
+        )
         self._estop_active = False
         self._paused = False
         self._last_command_ts: float = self._clock()
         self._last_applied_state: GamepadState = GamepadState()
+        self._state_known: bool = True
+        self._io_lock = asyncio.Lock()
+        self._last_io_latency_ms: float = 0.0
+        self._communication_failures: int = 0
+        self._watchdog_trigger_count: int = 0
+        self._last_write_neutralized: bool = False
 
     @property
     def estop_active(self) -> bool:
@@ -55,6 +89,34 @@ class SafetyGuard(ControllerBackend):
     @property
     def last_applied_state(self) -> GamepadState:
         return self._last_applied_state
+
+    @property
+    def applied_state_unknown(self) -> bool:
+        """True when the last backend write failed/was interrupted and state is UNKNOWN."""
+        return not self._state_known
+
+    @property
+    def is_confirmed_neutral(self) -> bool:
+        """True only when the controller state is known AND confirmed neutral."""
+        return self._state_known and self._last_applied_state.is_neutral()
+
+    @property
+    def last_io_latency_ms(self) -> float:
+        """Duration of the last successful backend I/O call (browser apply time)."""
+        return self._last_io_latency_ms
+
+    @property
+    def communication_failure_count(self) -> int:
+        return self._communication_failures
+
+    @property
+    def watchdog_trigger_count(self) -> int:
+        return self._watchdog_trigger_count
+
+    @property
+    def last_write_neutralized(self) -> bool:
+        """True when the latest set_state was neutralized because E-STOP/pause latched in flight."""
+        return self._last_write_neutralized
 
     def sanitize(self, state: GamepadState) -> GamepadState:
         """Filter disallowed system buttons and ensure all analog channels are clamped."""
@@ -71,24 +133,90 @@ class SafetyGuard(ControllerBackend):
             buttons=buttons,
         )
 
-    async def set_state(self, state: GamepadState) -> None:
-        if self._estop_active or self._paused:
-            if not self._last_applied_state.is_neutral():
-                await self.reset()
-            return
+    def _mark_unknown(self) -> None:
+        self._state_known = False
 
-        safe_state = self.sanitize(state)
-        self._last_command_ts = self._clock()
-        self._last_applied_state = safe_state
-        await self._backend.set_state(safe_state)
+    async def _call_backend(self, operation: str, coro_factory):
+        started = self._clock()
+        try:
+            result = await asyncio.wait_for(coro_factory(), timeout=self.io_timeout_s)
+        except asyncio.TimeoutError as exc:
+            self._mark_unknown()
+            self._communication_failures += 1
+            raise ControllerCommunicationError(
+                f"controller {operation} timed out after {self.io_timeout_s:.2f}s"
+            ) from exc
+        except asyncio.CancelledError:
+            # Cancellation mid-write leaves the actual controller state unknown.
+            self._mark_unknown()
+            raise
+        except Exception:
+            self._mark_unknown()
+            self._communication_failures += 1
+            raise
+        self._last_io_latency_ms = max(0.0, (self._clock() - started) * 1000.0)
+        return result
+
+    async def _reset_locked(self) -> None:
+        """Neutralize with limited capped exponential backoff retries (holds _io_lock)."""
+        neutral = GamepadState()
+        attempts = 1 + self.comm_retry_attempts
+        last_exc: BaseException | None = None
+        for attempt in range(attempts):
+            try:
+                await self._call_backend("reset", self._backend.reset)
+            except Exception as exc:
+                last_exc = exc
+                self._mark_unknown()
+                if attempt + 1 < attempts:
+                    delay = min(
+                        self.comm_retry_max_delay_s,
+                        self.comm_retry_base_delay_s * (2**attempt),
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    else:
+                        await asyncio.sleep(0)
+                continue
+            self._last_applied_state = neutral
+            self._state_known = True
+            self._last_command_ts = self._clock()
+            return
+        assert last_exc is not None
+        raise last_exc
+
+    async def set_state(self, state: GamepadState) -> None:
+        self._last_write_neutralized = False
+        async with self._io_lock:
+            if self._estop_active or self._paused:
+                if not self.is_confirmed_neutral:
+                    await self._reset_locked()
+                return
+
+            safe_state = self.sanitize(state)
+            self._last_command_ts = self._clock()
+            try:
+                await self._call_backend(
+                    "set_state", lambda: self._backend.set_state(safe_state)
+                )
+            except Exception:
+                # Never claim the state was applied when the write did not succeed;
+                # _call_backend already marked the state UNKNOWN.
+                raise
+
+            # Late-write guard: if E-STOP / pause was latched while the write was
+            # in flight, immediately neutralize so a stale command cannot persist.
+            if self._estop_active or self._paused:
+                await self._reset_locked()
+                self._last_write_neutralized = True
+                return
+
+            self._last_applied_state = safe_state
+            self._state_known = True
 
     async def reset(self) -> None:
-        neutral = GamepadState()
-        # Fail-closed: only record the neutral state after the backend (and in the
-        # browser backend, the in-page state readback) confirmed neutralization.
-        await self._backend.reset()
-        self._last_applied_state = neutral
-        self._last_command_ts = self._clock()
+        async with self._io_lock:
+            await self._reset_locked()
 
     async def set_overlay(self, info: dict[str, str]) -> None:
         await self._backend.set_overlay(info)
@@ -100,7 +228,12 @@ class SafetyGuard(ControllerBackend):
     async def trigger_estop(self) -> None:
         """Activate emergency stop and immediately release all controller inputs."""
         self._estop_active = True
-        await self.reset()
+        try:
+            await self.reset()
+        except Exception:
+            # Fail-closed: E-STOP stays latched and state is UNKNOWN.
+            self._estop_active = True
+            raise
 
     def clear_estop(self) -> None:
         """Resume allowing commands after emergency stop."""
@@ -111,7 +244,12 @@ class SafetyGuard(ControllerBackend):
         """Pause or resume AI output; pausing immediately centers the controller."""
         self._paused = paused
         if paused:
-            await self.reset()
+            try:
+                await self.reset()
+            except Exception:
+                # Pause stays active and applied state is UNKNOWN (never falsely neutral).
+                self._paused = True
+                raise
         else:
             self._last_command_ts = self._clock()
 
@@ -120,10 +258,11 @@ class SafetyGuard(ControllerBackend):
 
         Returns True if the watchdog fired and reset the controller.
         """
-        if self._last_applied_state.is_neutral():
+        if self.is_confirmed_neutral:
             return False
         elapsed = self._clock() - self._last_command_ts
         if elapsed >= self.watchdog_timeout_s:
+            self._watchdog_trigger_count += 1
             await self.reset()
             return True
         return False

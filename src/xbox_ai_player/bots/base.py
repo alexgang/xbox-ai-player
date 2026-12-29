@@ -60,6 +60,11 @@ class LocalBotPolicy(BaseAgent):
         """Reset transient visual/session caches after browser disconnect or reconnect."""
         return None
 
+    @property
+    def ocr_cache_false_hits(self) -> int:
+        """Suspect OCR static-frame cache false hits (overridden by OCR-using bots)."""
+        return 0
+
 
 def load_custom_bot_from_file(script_path: Path, **kwargs: Any) -> LocalBotPolicy:
     """Dynamically load a Gemini-generated LocalBotPolicy plugin from a .py file.

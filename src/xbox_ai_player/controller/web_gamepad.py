@@ -44,6 +44,7 @@ _RESET_AND_VERIFY_JS = """() => {
   const st = pad.getState();
   const axes = Array.isArray(st && st.axes) ? st.axes.map((v) => Number(v) || 0) : [];
   const buttons = Array.isArray(st && st.buttons) ? st.buttons : [];
+  const connected = Boolean(st && st.connected === true);
   const axesNeutral = axes.length === 4 && axes.every((v) => Math.abs(v) <= 1e-3);
   const pressedButtons = [];
   const nonzeroButtons = [];
@@ -56,13 +57,14 @@ _RESET_AND_VERIFY_JS = """() => {
     buttons.length === 17 && pressedButtons.length === 0 && nonzeroButtons.length === 0;
   return {
     executed: true,
-    verified: Boolean(axesNeutral && buttonsNeutral),
+    verified: Boolean(connected && axesNeutral && buttonsNeutral),
+    object_present: true,
     axes,
     axes_neutral: axesNeutral,
     buttons_neutral: buttonsNeutral,
     pressed_buttons: pressedButtons,
     nonzero_buttons: nonzeroButtons,
-    connected: Boolean(st && st.connected),
+    connected,
   };
 }"""
 
@@ -192,12 +194,35 @@ class WebGamepadBackend(ControllerBackend):
                 "virtual gamepad reset not executed: "
                 f"{result.get('error') or 'reset() unavailable'}"
             )
-        if not result.get("verified"):
+        connected = result.get("connected")
+        axes = result.get("axes")
+        axes_neutral = (
+            isinstance(axes, list)
+            and len(axes) == 4
+            and all(abs(float(v)) <= 1e-3 for v in axes)
+        )
+        pressed_buttons = result.get("pressed_buttons") or []
+        nonzero_buttons = result.get("nonzero_buttons") or []
+        buttons_neutral = (
+            result.get("buttons_neutral") is True
+            and not pressed_buttons
+            and not nonzero_buttons
+        )
+        # Never trust only the page-provided boolean: independently require the
+        # virtual gamepad object to be connected with neutral axes and buttons.
+        verified = (
+            result.get("verified") is True
+            and connected is True
+            and axes_neutral
+            and buttons_neutral
+        )
+        if not verified:
             raise GamepadVerificationError(
                 "virtual gamepad neutral state unverified after reset: "
-                f"axes={result.get('axes')} "
-                f"pressed_buttons={result.get('pressed_buttons')} "
-                f"nonzero_buttons={result.get('nonzero_buttons')} "
+                f"connected={connected} "
+                f"axes={axes} "
+                f"pressed_buttons={pressed_buttons} "
+                f"nonzero_buttons={nonzero_buttons} "
                 f"error={result.get('error')}"
             )
 
